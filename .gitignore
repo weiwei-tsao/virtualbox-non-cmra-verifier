@@ -35,3 +35,6 @@ pnpm-debug.log*
 .vscode/*
 !.vscode/extensions.json
 !.vscode/settings.json
+
+### Archify working files (diagram sources live in docs/diagrams/src)
+.archify/
