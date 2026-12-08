@@ -255,7 +255,7 @@ virtualbox-verifier/
 
 ```json
 {
-  "outdatedOnly": true,
+  "onlyOutdated": true,
   "forceRevalidate": false
 }
 ```
@@ -514,7 +514,7 @@ CRAWLER_CONCURRENCY=5
 ### Vercel (Frontend)
 
 - Connect GitHub repo
-- Set `VITE_API_URL` environment variable
+- Set `VITE_API_BASE_URL` environment variable (baked in at build time)
 
 ### Firestore Indexes
 
@@ -562,7 +562,7 @@ When fixing parser bugs:
 
 1. Update `CurrentParserVersion` in `scraper.go`
 2. Deploy updated code
-3. Call `POST /api/crawl/reprocess` with `outdatedOnly: true`
+3. Call `POST /api/crawl/reprocess` with `onlyOutdated: true`
 4. Records update in ~2 minutes without re-fetching
 
 ---

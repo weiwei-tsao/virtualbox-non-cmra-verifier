@@ -45,24 +45,28 @@ internal/business/crawler/
 ├── parser.go
 ├── parser_test.go
 └── testdata/
-    ├── sample_page.html
-    ├── atmb_location.html
-    └── ipost1_response.json
+    └── sample_page.html      # real ATMB detail page
 ```
 
-**Pattern**: Store test fixtures in `testdata/` subdirectory (Go convention, excluded from builds).
+**Pattern**: Store test fixtures in `testdata/` subdirectory (Go convention, excluded from builds). Add new fixtures (e.g., an iPost1 AJAX response) here rather than inlining large HTML.
 
 ### Loading Test Data
 
 ```go
-func TestParser(t *testing.T) {
-    htmlBytes, err := os.ReadFile("testdata/sample_page.html")
+func TestParseMailboxHTML(t *testing.T) {
+    f, err := os.Open("testdata/sample_page.html")
     if err != nil {
-        t.Fatalf("Failed to load test data: %v", err)
+        t.Fatalf("open sample html: %v", err)
     }
+    defer f.Close()
 
-    doc, err := goquery.NewDocumentFromReader(bytes.NewReader(htmlBytes))
-    // ... test parsing ...
+    mailbox, err := ParseMailboxHTML(f, "https://anytimemailbox.com/locations/default")
+    if err != nil {
+        t.Fatalf("ParseMailboxHTML: %v", err)
+    }
+    if mailbox.AddressRaw.State != "IL" {
+        t.Errorf("state = %q, want %q", mailbox.AddressRaw.State, "IL")
+    }
 }
 ```
 
@@ -84,7 +88,7 @@ go test ./...
 go test ./internal/business/crawler -v
 
 # Specific test function
-go test ./internal/business/crawler -run TestParseATMBLocation -v
+go test ./internal/business/crawler -run TestParseMailboxHTML -v
 
 # With coverage
 go test ./internal/business/crawler -cover
@@ -104,41 +108,67 @@ go test ./internal/business/crawler -cover
 
 ## Mock Patterns
 
+### Existing Test Files
+
+| Package | Tests |
+|---------|-------|
+| `internal/business/crawler` | `parser_test.go`, `scraper_test.go`, `reprocess_test.go` |
+| `internal/business/validation` | `service_test.go`, `batch_handler_test.go`, `backoff_test.go`, `errors_test.go` |
+| `internal/platform/smarty` | `client_test.go` (mock, circuit breaker, batch) |
+| `internal/platform/http` | `router_test.go` (export filename) |
+
 ### Smarty API Mock
 
-Use environment variable to enable mock mode:
+Runtime mock mode via environment variable:
 
 ```bash
 # .env.local
 SMARTY_MOCK=true
 ```
 
-**Implementation**:
+**Implementation** (`smarty/client.go`): `ValidateMailbox` and `ValidateMailboxBatch` check `c.mock` and return the input with `CMRA="Y"`, `RDI="Commercial"`, a `StandardizedAddress` built from `AddressRaw`, and `LastValidatedAt=now`, without network calls.
+
+In unit tests, construct the client directly:
 
 ```go
-// In smarty/client.go
-func (c *Client) BatchValidate(ctx context.Context, addrs []AddressRaw) ([]Result, error) {
-    if c.config.Mock {
-        return c.mockValidate(addrs), nil
-    }
+c := New(http.DefaultClient, Config{Mock: true})
+```
 
-    return c.realAPICall(ctx, addrs)
+or inject a fake `HTTPClient` to test real request/response handling:
+
+```go
+type roundTripperFunc func(req *http.Request) (*http.Response, error)
+func (f roundTripperFunc) Do(req *http.Request) (*http.Response, error) { return f(req) }
+
+c := New(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+    return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(bytes.NewReader(nil))}, nil
+}), Config{AuthIDs: []string{"id"}, AuthTokens: []string{"tok"}})
+```
+
+### Interface Fakes
+
+Business code depends on small interfaces, so tests use in-memory fakes instead of Firestore, e.g. `scraper_test.go`:
+
+```go
+type mockFetcher struct {                                 // implements crawler.HTMLFetcher
+    html   []byte
+    perURL map[string][]byte
+    err    error
 }
 
-func (c *Client) mockValidate(addrs []AddressRaw) []Result {
-    results := make([]Result, len(addrs))
-    for i := range addrs {
-        results[i] = Result{
-            CMRA: "Y",
-            RDI:  "Commercial",
-            // ... other fields ...
-        }
-    }
-    return results
+type mockStore struct {                                   // implements crawler.MailboxStore
+    existing    map[string]model.Mailbox
+    saved       []model.Mailbox
+    activeCalls []bulkSetActiveCall
+}
+
+func (m *mockStore) BatchUpsert(ctx context.Context, mailboxes []model.Mailbox) error {
+    m.saved = append(m.saved, mailboxes...)
+    return nil
 }
 ```
 
-**Pattern**: Mock returns deterministic data for testing without API calls/quota usage.
+**Pattern**: Fake the interface at the package boundary (`HTMLFetcher`, `MailboxStore`, `ValidationClient`, `validation.MailboxRepository`); assert on what was saved.
 
 ---
 
@@ -147,7 +177,7 @@ func (c *Client) mockValidate(addrs []AddressRaw) []Result {
 ### Pattern
 
 ```go
-func TestParseATMBLocation(t *testing.T) {
+func TestParseMailboxHTMLCases(t *testing.T) {
     tests := []struct {
         name     string
         html     string
@@ -176,9 +206,7 @@ func TestParseATMBLocation(t *testing.T) {
 
     for _, tt := range tests {
         t.Run(tt.name, func(t *testing.T) {
-            doc, _ := goquery.NewDocumentFromReader(strings.NewReader(tt.html))
-
-            result, err := parseATMBLocation(doc)
+            result, err := ParseMailboxHTML(strings.NewReader(tt.html), "https://example.com/l/test")
 
             if tt.wantErr {
                 if err == nil {
@@ -208,42 +236,10 @@ func TestParseATMBLocation(t *testing.T) {
 
 ### Testing HTML Parsing
 
-```go
-func TestParseATMBLocation(t *testing.T) {
-    // Load fixture
-    htmlBytes, err := os.ReadFile("testdata/atmb_location.html")
-    if err != nil {
-        t.Fatalf("Failed to load test fixture: %v", err)
-    }
+- ATMB: `ParseMailboxHTML(r io.Reader, sourceLink string) (model.Mailbox, error)` against `testdata/sample_page.html`
+- iPost1: `ipost1.ParseLocationsHTML(htmlContent string) ([]model.Mailbox, error)` against an AJAX `display` fragment
 
-    // Parse
-    doc, err := goquery.NewDocumentFromReader(bytes.NewReader(htmlBytes))
-    if err != nil {
-        t.Fatalf("Failed to parse HTML: %v", err)
-    }
-
-    // Test parser
-    result, err := parseATMBLocation(doc, "https://example.com/location/123")
-    if err != nil {
-        t.Fatalf("parseATMBLocation failed: %v", err)
-    }
-
-    // Assertions
-    if result.Name == "" {
-        t.Error("Name should not be empty")
-    }
-
-    if result.AddressRaw.State != "CA" {
-        t.Errorf("State = %v, want CA", result.AddressRaw.State)
-    }
-
-    if result.Price <= 0 {
-        t.Errorf("Price = %v, should be positive", result.Price)
-    }
-}
-```
-
-**Pattern**: Use real HTML fixtures from actual websites, test all extracted fields.
+**Pattern**: Use real HTML fixtures from the actual sites and assert every extracted field (name, street, city, state, zip, price). When a parser fix changes output, add a fixture case and bump `CurrentParserVersion`.
 
 ---
 
@@ -254,10 +250,11 @@ func TestParseATMBLocation(t *testing.T) {
 Tests single function in isolation:
 
 ```go
-func TestComputeDataHash(t *testing.T) {
-    hash1 := computeDataHash("ABC Store", "123 Main", "Dover", "DE", "19901")
-    hash2 := computeDataHash("ABC Store", "123 Main", "Dover", "DE", "19901")
-    hash3 := computeDataHash("XYZ Store", "123 Main", "Dover", "DE", "19901")
+func TestHashMailboxKey(t *testing.T) {
+    addr := model.AddressRaw{Street: "123 Main", City: "Dover", State: "DE", Zip: "19901"}
+    hash1 := util.HashMailboxKey("ABC Store", addr)
+    hash2 := util.HashMailboxKey("ABC Store", addr)
+    hash3 := util.HashMailboxKey("XYZ Store", addr)
 
     if hash1 != hash2 {
         t.Error("Same input should produce same hash")
@@ -271,7 +268,7 @@ func TestComputeDataHash(t *testing.T) {
 
 ### Integration Test
 
-Tests multiple components together:
+Tests multiple components together. There are no Firestore-backed integration tests in the repo today; if you add one, guard it like this (illustrative):
 
 ```go
 func TestCrawlerFullWorkflow(t *testing.T) {

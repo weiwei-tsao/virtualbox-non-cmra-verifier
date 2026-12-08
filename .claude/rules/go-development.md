@@ -52,12 +52,16 @@ Grep "type AddressRaw struct"
 
 | Type | Location | Purpose |
 |------|----------|---------|
-| `Mailbox` | `pkg/model/mailbox.go` | Core record with HTML, parser version, hash |
-| `CrawlRun` | `pkg/model/crawl_run.go` | Job tracking with status and stats |
-| `AddressRaw` | `pkg/model/address.go` | User input address |
-| `StandardizedAddress` | `pkg/model/address.go` | Smarty validated address |
-| `Config` | `pkg/model/config.go` | Environment configuration |
-| `SystemStats` | `pkg/model/stats.go` | Aggregate statistics |
+| `Mailbox` | `pkg/model/model.go` | Core record: address, CMRA/RDI, `rawHTML`, parser version, hash, validation status/priority/attempts |
+| `AddressRaw` | `pkg/model/model.go` | Scraped (unstandardized) address |
+| `StandardizedAddress` | `pkg/model/model.go` | Smarty-normalized address |
+| `CrawlRun`, `CrawlRunStats`, `ErrorSample` | `pkg/model/model.go` | Crawl/reprocess job tracking |
+| `ValidationRun`, `ValidationRunStats`, `ValidationItem` | `pkg/model/model.go` | Validation job tracking |
+| `SystemStats` | `pkg/model/model.go` | Aggregate statistics (`system/stats`) |
+| `CrawlerConfig` | `pkg/model/config.go` | Crawler/validation tuning (`DefaultCrawlerConfig()`) |
+| `config.Config` | `internal/platform/config/config.go` | Env configuration (not in `pkg/model`) |
+
+Package-local types also exist where they belong to one package: `repository.MailboxQuery`, `repository.ValidationStats`, `validation.QuotaUsage`, `crawler.ScrapeStats`, `smarty.Config`.
 
 ### Common Violations
 
@@ -91,15 +95,22 @@ func handler() {
 ### Correct Structure
 
 ```
-scripts/
-├── batch_validate/
-│   └── main.go          # package main
-├── check_cmra_rdi/
-│   └── main.go          # package main
-├── find_missing_html/
-│   └── main.go          # package main
-└── test_smarty_api/
-    └── main.go          # package main
+scripts/                     # ad-hoc tools
+├── batch_validate/main.go
+├── check_cmra_rdi/main.go
+├── find_missing_html/main.go
+├── fix_phantom_runs/main.go    # make fix-phantom-runs
+├── force_revalidate/main.go    # make force-revalidate
+├── test_fetch/main.go
+└── test_smarty_api/main.go
+
+cmd/                         # server + maintained data tools
+├── server/main.go
+├── check-firestore/main.go     # make check-firestore
+├── check-rdi/main.go           # make check-rdi
+├── migrate-add-source/main.go
+├── migrate-clean-addresses/main.go
+└── migrate-validation-fields/main.go
 ```
 
 ### Why?
@@ -111,7 +122,8 @@ Prevents "main redeclared in this block" errors when multiple `package main` fil
 ```bash
 # From apps/api/
 go run ./scripts/batch_validate
-go run ./scripts/check_cmra_rdi
+go run ./cmd/check-firestore
+# or from repo root: make help
 ```
 
 ---
@@ -256,7 +268,7 @@ func (s *Service) Start(ctx context.Context) error {
     }
 
     // Pass to validator
-    results, err := s.validator.BatchValidate(ctx, addresses)
+    results, err := s.validator.ValidateMailboxBatch(ctx, mailboxes)
     // ...
 }
 ```

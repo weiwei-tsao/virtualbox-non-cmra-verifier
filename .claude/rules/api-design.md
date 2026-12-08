@@ -4,18 +4,28 @@
 
 ### Resource Endpoints
 
-```
-/api/mailboxes          GET    - List mailboxes
-/api/mailboxes/export   GET    - Export mailboxes as CSV
-/api/stats              GET    - Get statistics
-/api/stats/refresh      POST   - Recompute statistics
+All routes are registered in `internal/platform/http/router.go`.
 
-/api/crawl/run          POST   - Start ATMB crawl
-/api/crawl/ipost1/run   POST   - Start iPost1 crawl
-/api/crawl/reprocess    POST   - Reprocess from stored HTML
-/api/crawl/status       GET    - Get crawl status
-/api/crawl/runs         GET    - List crawl runs
-/api/crawl/runs/:runId/cancel  POST  - Cancel specific run
+```
+/healthz                               GET    - Health check (outside /api)
+
+/api/mailboxes                         GET    - List mailboxes (filters + page/pageSize)
+/api/mailboxes/export                  GET    - Export mailboxes as CSV (stream)
+/api/stats                             GET    - Get statistics (system/stats singleton)
+/api/stats/refresh                     POST   - Recompute statistics
+
+/api/crawl/run                         POST   - Start ATMB crawl
+/api/crawl/ipost1/run                  POST   - Start iPost1 crawl
+/api/crawl/reprocess                   POST   - Reprocess from stored HTML
+/api/crawl/status                      GET    - Get crawl status (?runId=)
+/api/crawl/runs                        GET    - List last 20 crawl runs
+/api/crawl/runs/:runId/cancel          POST   - Cancel specific run
+
+/api/validation/run                    POST   - Start validation in background
+/api/validation/stats                  GET    - Count per validation status
+/api/validation/runs                   GET    - List last 20 validation runs
+/api/validation/runs/:runId            GET    - Get one validation run
+/api/validation/revalidation/check     POST   - Run revalidation check (synchronous)
 ```
 
 ### Naming Rules
@@ -45,10 +55,13 @@ Use for complex operations:
 ```json
 POST /api/crawl/reprocess
 {
-  "outdatedOnly": true,
+  "onlyOutdated": true,
+  "targetVersion": "v1.2",
   "forceRevalidate": false
 }
 ```
+
+`POST /api/crawl/run` takes `{"links": [...]}`; send `{}` to use `CRAWL_LINK_SEEDS`. An empty body fails `BindJSON` with 400.
 
 ### Path Parameters
 
@@ -75,12 +88,14 @@ c.JSON(http.StatusOK, gin.H{
     "page":  page,
 })
 
-// Action confirmation
+// Action confirmation (background job)
 c.JSON(http.StatusOK, gin.H{
     "runId":   runID,
-    "message": "Crawl started successfully",
+    "message": "iPost1 crawl started. Check status with GET /api/crawl/status?runId=" + runID,
 })
 ```
+
+Long-running work (crawls, reprocess, `/validation/run`) starts a goroutine on `context.Background()` and returns at once; clients poll `/api/crawl/status`, `/api/crawl/runs` or `/api/validation/runs`. List endpoints wrap results as `{"items": [...]}`; `/api/mailboxes` returns `{"items", "total", "page"}`.
 
 ### Error Response
 
@@ -135,7 +150,7 @@ func (r *Router) listMailboxes(c *gin.Context) {
 }
 ```
 
-**Pattern**: Always provide defaults and validate ranges.
+**Pattern**: Always provide defaults and validate ranges. Note: the current `listMailboxes` handler only applies defaults (repository falls back to page 1 / size 50) and does not clamp `pageSize`; add clamping when touching it.
 
 ### Boolean Parameters
 
@@ -172,6 +187,8 @@ query := repository.MailboxQuery{
 ## Dynamic Filename Generation
 
 Export endpoints should generate descriptive filenames based on active filters.
+
+> Note: the web app's `useCSVExport` currently ignores this header and builds its own `mailbox_..._{local time}.csv` name (see `frontend-components.md` § Export Filename Format). The backend name still applies to direct API downloads.
 
 ### Pattern
 
@@ -264,7 +281,7 @@ func (r *Router) corsMiddleware() gin.HandlerFunc {
 c.Header("Access-Control-Expose-Headers", "Content-Disposition")
 ```
 
-**Why**: Frontend needs to read `Content-Disposition` header to extract dynamic filename. Without this, the header is hidden by browser CORS policy.
+**Why**: A cross-origin client can only read `Content-Disposition` (to use the server's filename) if it is exposed. The current web app doesn't read it, but keep the header for API consumers.
 
 ---
 
@@ -284,15 +301,18 @@ func (r *Router) exportMailboxes(c *gin.Context) {
     writer := csv.NewWriter(c.Writer)
     defer writer.Flush()
 
-    // Write header
-    if err := writer.Write([]string{"name", "street", "city", "state", "zip"}); err != nil {
+    // Write header (actual columns)
+    if err := writer.Write([]string{"name", "street", "city", "state", "zip", "price", "link", "cmra", "rdi", "source"}); err != nil {
         c.Status(http.StatusInternalServerError)
         return
     }
 
     // Stream records one by one
     err := r.mailboxes.StreamWithQuery(c.Request.Context(), query, func(mb model.Mailbox) error {
-        row := []string{mb.Name, mb.AddressRaw.Street, mb.AddressRaw.City, mb.AddressRaw.State, mb.AddressRaw.Zip}
+        row := []string{
+            mb.Name, mb.AddressRaw.Street, mb.AddressRaw.City, mb.AddressRaw.State, mb.AddressRaw.Zip,
+            fmt.Sprintf("%.2f", mb.Price), mb.Link, mb.CMRA, mb.RDI, mb.Source,
+        }
         return writer.Write(row)
     })
 
@@ -411,29 +431,38 @@ func (r *Router) reprocessMailboxes(c *gin.Context) {
 ### Grouping by Resource
 
 ```go
+router := gin.New()
+router.Use(gin.Logger(), gin.Recovery(), r.corsMiddleware())
+
+router.GET("/healthz", func(c *gin.Context) {
+    c.JSON(http.StatusOK, gin.H{"status": "ok"})
+})
+
 api := router.Group("/api")
 {
-    // Mailbox endpoints
     api.GET("/mailboxes", r.listMailboxes)
     api.GET("/mailboxes/export", r.exportMailboxes)
-
-    // Stats endpoints
     api.GET("/stats", r.getStats)
     api.POST("/stats/refresh", r.refreshStats)
-
-    // Crawl endpoints
     api.POST("/crawl/run", r.startCrawl)
     api.POST("/crawl/reprocess", r.reprocessMailboxes)
     api.GET("/crawl/status", r.getCrawlStatus)
     api.GET("/crawl/runs", r.listCrawlRuns)
     api.POST("/crawl/runs/:runId/cancel", r.cancelCrawlRun)
 
-    // Source-specific crawl endpoints
+    // iPost1 specific endpoints
     api.POST("/crawl/ipost1/run", r.startIPost1Crawl)
+
+    // Validation endpoints
+    api.POST("/validation/run", r.runValidation)
+    api.GET("/validation/stats", r.getValidationStats)
+    api.GET("/validation/runs", r.listValidationRuns)
+    api.GET("/validation/runs/:runId", r.getValidationRun)
+    api.POST("/validation/revalidation/check", r.checkRevalidation)
 }
 ```
 
-**Pattern**: Group related endpoints together with comments for readability.
+**Pattern**: Group related endpoints together with comments for readability. New dependencies are passed to `NewRouter` from `cmd/server/main.go`. Handlers whose service may be nil (`validationSvc`, `revalidationChk`) return 503.
 
 ---
 
@@ -454,3 +483,5 @@ log.Printf("Failed to start crawl for source %s: %v", source, err)
 ```
 
 **Pattern**: Never expose internal error details to API consumers (security risk). Log detailed errors server-side.
+
+**Current state**: most handlers still return `gin.H{"error": err.Error()}` (and crawl start/cancel failures as 400). Follow the pattern above for new handlers, and convert existing ones when you touch them.

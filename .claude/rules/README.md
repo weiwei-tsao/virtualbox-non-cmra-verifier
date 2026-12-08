@@ -7,7 +7,7 @@ This directory contains topic-specific development rules for the virtualbox-veri
 | File | Focus | Lines | Purpose |
 |------|-------|-------|---------|
 | [`go-development.md`](./go-development.md) | Go patterns | ~200 | Struct changes, type safety, imports, error handling |
-| [`crawler-architecture.md`](./crawler-architecture.md) | Crawler workflows | ~250 | Batch processing, parser versioning, deduplication, worker pools |
+| [`crawler-architecture.md`](./crawler-architecture.md) | Crawler workflows | ~250 | Crawl → pending → async validation, status lifecycle, parser versioning, deduplication |
 | [`api-design.md`](./api-design.md) | HTTP API | ~200 | RESTful naming, request/response patterns, CORS, streaming |
 | [`frontend-components.md`](./frontend-components.md) | React patterns | ~200 | Toast system, badges, hooks, CSV export, TypeScript |
 | [`database.md`](./database.md) | Firestore | ~250 | Repository pattern, batch operations, indexes, streaming queries |
@@ -46,7 +46,8 @@ Reference these rules files when working on:
 
 ### Most Common Patterns
 
-- **Batch processing workflow** → `crawler-architecture.md` § Batch Processing Workflow
+- **Crawl / validation split** → `crawler-architecture.md` § Crawl Writes, Validation Enriches
+- **Validation status lifecycle** → `crawler-architecture.md` § Validation Status Lifecycle
 - **Parser version updates** → `crawler-architecture.md` § Parser Versioning System
 - **API endpoint design** → `api-design.md` § RESTful Naming Conventions
 - **Toast notifications** → `frontend-components.md` § Toast Notification System
@@ -56,7 +57,8 @@ Reference these rules files when working on:
 ### Common Gotchas
 
 - **Forgetting to increment parser version** → `crawler-architecture.md` § Common Pitfalls
-- **Not using batch Smarty validation** → `crawler-architecture.md` § Batch Processing Workflow
+- **Calling Smarty from a crawler / per address** → `crawler-architecture.md` § Critical Rules
+- **Expecting ATMB re-crawls to refresh existing pages** → `crawler-architecture.md` § Data Deduplication
 - **Type duplication** → `go-development.md` § No Type Duplication
 - **Missing composite indexes** → `database.md` § Required Composite Indexes
 - **Checking `parsed.CMRA` after parsing** → `crawler-architecture.md` § Data Deduplication
