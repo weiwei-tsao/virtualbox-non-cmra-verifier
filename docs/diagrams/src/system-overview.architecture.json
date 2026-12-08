@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Virtual Mailbox Verifier — System Overview",
+    "output": ".archify/architecture-system-overview-20261207-205308/system-overview.html",
+    "locale": "en",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "git@github.com:weiwei-tsao/virtualbox-non-cmra-verifier.git",
+      "link_mode": "local-only",
+      "revision": "762aa864eec2586296c1a98b5b3fabf0d59234e6"
+    }
+  },
+  "components": [
+    { "id": "operator", "type": "external", "label": "Operator", "sublabel": "browser", "pos": [40, 240], "size": [110, 60] },
+    { "id": "web", "type": "frontend", "label": "React Dashboard", "sublabel": "Vite SPA · Nginx", "pos": [210, 240], "size": [140, 64],
+      "sources": [ { "path": "apps/web/services/api.ts", "line": 1, "end_line": 22 }, { "path": "apps/web/App.tsx", "line": 1, "end_line": 36 } ] },
+    { "id": "api", "type": "backend", "label": "Gin HTTP API", "sublabel": "/api/* · CORS", "pos": [410, 240], "size": [160, 64],
+      "sources": [ { "path": "apps/api/internal/platform/http/router.go", "line": 52, "end_line": 83 }, { "path": "apps/api/cmd/server/main.go", "line": 98, "end_line": 119 } ] },
+    { "id": "crawl", "type": "backend", "label": "Crawl Service", "sublabel": "ATMB · iPost1 · reprocess", "tag": "30-min cancellable job", "pos": [710, 70], "size": [190, 74],
+      "sources": [ { "path": "apps/api/internal/business/crawler/service.go", "line": 45, "end_line": 71 }, { "path": "apps/api/internal/business/crawler/scraper.go", "line": 87, "end_line": 240 }, { "path": "apps/api/internal/business/crawler/ipost1/discovery.go", "line": 86, "end_line": 205 } ] },
+    { "id": "atmb", "type": "external", "label": "anytimemailbox.com", "sublabel": "static HTML · goquery", "pos": [1030, 20], "size": [180, 56],
+      "sources": [ { "path": "apps/api/internal/business/crawler/fetcher.go", "line": 23, "end_line": 49 } ] },
+    { "id": "ipost1", "type": "external", "label": "iPost1", "sublabel": "Cloudflare-protected AJAX", "pos": [1030, 120], "size": [180, 56],
+      "sources": [ { "path": "apps/api/internal/business/crawler/ipost1/client.go", "line": 38, "end_line": 130 } ] },
+    { "id": "mailboxes", "type": "database", "label": "mailboxes", "sublabel": "rawHTML · hash · status", "pos": [710, 240], "size": [190, 64],
+      "sources": [ { "path": "apps/api/internal/repository/mailbox_repo.go", "line": 86, "end_line": 124 }, { "path": "apps/api/internal/repository/mailbox_repo.go", "line": 284, "end_line": 330 } ] },
+    { "id": "rundocs", "type": "database", "label": "Run & system docs", "sublabel": "runs · stats · config · quota", "pos": [1030, 240], "size": [180, 64],
+      "sources": [ { "path": "apps/api/internal/repository/run_repo.go", "line": 25, "end_line": 47 }, { "path": "apps/api/internal/repository/stats_repo.go", "line": 21, "end_line": 41 }, { "path": "apps/api/internal/business/validation/quota_manager.go", "line": 98, "end_line": 110 } ] },
+    { "id": "workers", "type": "backend", "label": "Background Workers", "sublabel": "daily 02:00 UTC recheck", "tag": "feature-flagged", "pos": [410, 420], "size": [160, 74],
+      "sources": [ { "path": "apps/api/cmd/server/main.go", "line": 100, "end_line": 189 } ] },
+    { "id": "validation", "type": "backend", "label": "Validation Service", "sublabel": "quota · priority · retry", "pos": [710, 420], "size": [190, 64],
+      "sources": [ { "path": "apps/api/internal/business/validation/service.go", "line": 247, "end_line": 356 }, { "path": "apps/api/internal/business/validation/revalidation_checker.go", "line": 43, "end_line": 130 }, { "path": "apps/api/internal/business/validation/batch_handler.go", "line": 67, "end_line": 90 } ] },
+    { "id": "smarty", "type": "external", "label": "Smarty US Street", "sublabel": "CMRA · RDI", "tag": "multi-credential", "pos": [1030, 420], "size": [180, 64],
+      "sources": [ { "path": "apps/api/internal/platform/smarty/client.go", "line": 62, "end_line": 100 }, { "path": "apps/api/internal/platform/smarty/client.go", "line": 279, "end_line": 341 } ] }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "Firestore", "wraps": ["mailboxes", "rundocs"] }
+  ],
+  "connections": [
+    { "id": "op-web", "from": "operator", "to": "web", "label": "HTTPS", "variant": "emphasis" },
+    { "id": "web-api", "from": "web", "to": "api", "label": "REST", "variant": "emphasis" },
+    { "id": "api-crawl", "from": "api", "to": "crawl", "label": "start · cancel", "variant": "emphasis" },
+    { "id": "crawl-atmb", "from": "crawl", "to": "atmb", "label": "HTTP GET" },
+    { "id": "crawl-ipost1", "from": "crawl", "to": "ipost1", "label": "chromedp" },
+    { "id": "crawl-mailboxes", "from": "crawl", "to": "mailboxes", "label": "upsert as pending", "variant": "emphasis" },
+    { "id": "crawl-rundocs", "from": "crawl", "to": "rundocs", "label": "run status · stats", "fromSide": "bottom", "toSide": "top" },
+    { "id": "api-mailboxes", "from": "api", "to": "mailboxes", "label": "list · CSV stream" },
+    { "id": "api-validation", "from": "api", "to": "validation", "label": "manual run" },
+    { "id": "workers-validation", "from": "workers", "to": "validation", "label": "every 5 min", "variant": "dashed" },
+    { "id": "validation-mailboxes", "from": "validation", "to": "mailboxes", "label": "pending → CMRA/RDI", "variant": "emphasis" },
+    { "id": "validation-smarty", "from": "validation", "to": "smarty", "label": "POST ≤100/batch", "variant": "emphasis" },
+    { "id": "validation-rundocs", "from": "validation", "to": "rundocs", "label": "quota · run log" }
+  ],
+  "cards": [
+    { "dot": "cyan", "title": "Crawl writes, never validates", "items": ["New or changed records saved with validationStatus=pending, priority high", "Unchanged hash + existing CMRA keeps prior CMRA/RDI", "Mark-and-sweep soft-deletes links gone from source"] },
+    { "dot": "emerald", "title": "Validation loop", "items": ["Daily budget split by priority (quota_usage doc)", "Smarty rotates credentials on 402/429", "Failures move to retry_scheduled with backoff", "Daily recheck marks records >90 days as needs_revalidation"] },
+    { "dot": "amber", "title": "Exceptions", "items": ["Reprocess re-parses stored rawHTML; calls Smarty only if hash changed or forceRevalidate", "Workers start only with ENABLE_VALIDATION_WORKERS / ENABLE_REVALIDATION_CHECKER", "API also reads crawl_runs, validation_runs, system/stats (not drawn)"] }
+  ]
+}

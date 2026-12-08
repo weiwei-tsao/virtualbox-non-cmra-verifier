@@ -51,65 +51,48 @@ This system automatically scrapes virtual mailbox address data from multiple pro
 
 ### High-Level Architecture
 
+> Interactive version with source links: [diagrams/system-overview.html](diagrams/system-overview.html) (open in a browser).
+
+Crawling and validation are decoupled. Crawlers only write records (new or changed ones as `validationStatus=pending`); the validation service calls Smarty later, within a daily quota.
+
+```mermaid
+flowchart LR
+    op([Operator]) -->|HTTPS| web[React dashboard<br/>Mailboxes · Analytics · Crawler]
+    web -->|REST| api[Gin HTTP API<br/>router + CORS]
+
+    subgraph go[Go API process · cmd/server]
+        api -->|start · cancel| crawl[Crawl Service<br/>ATMB · iPost1 · reprocess]
+        api -->|manual run| val[Validation Service<br/>QuotaManager · BatchHandler · backoff]
+        workers[Background workers<br/>validation every 5 min<br/>revalidation daily 02:00 UTC] -.->|tick| val
+    end
+
+    crawl -->|HTTP GET + goquery| atmb[(anytimemailbox.com)]
+    crawl -->|chromedp headless Chrome| ipost1[(iPost1 AJAX)]
+
+    subgraph fs[Firestore]
+        mb[(mailboxes)]
+        runs[(crawl_runs · validation_runs)]
+        sys[(system/stats · system_config)]
+    end
+
+    crawl -->|BatchUpsert, status=pending| mb
+    crawl -->|run status| runs
+    crawl -->|aggregate stats| sys
+    api -->|list · CSV stream · stats| mb
+    val -->|fetch pending / needs_revalidation<br/>write CMRA + RDI| mb
+    val -->|run log| runs
+    val -->|quota_usage| sys
+    val -->|POST ≤100 per batch| smarty[Smarty US Street API<br/>multi-credential round-robin]
+    crawl -.->|reprocess only: hash changed<br/>or forceRevalidate| smarty
 ```
-+-------------------------------------------------------------------+
-|                    FRONTEND (React + TypeScript)                   |
-|                        apps/web/                                   |
-|   +-------------+  +-------------+  +------------------+           |
-|   | Mailboxes   |  | Analytics   |  | Crawler Control  |          |
-|   | (Dashboard) |  | (Charts)    |  | (Jobs/Status)    |          |
-+-------+---------------+------------------+--------------------+----+
-        |               |                  |
-        v               v                  v
-+-------------------------------------------------------------------+
-|                    GO BACKEND (Gin Framework)                      |
-|                        apps/api/                                   |
-|  +--------------------------------------------------------------+  |
-|  |                 HTTP Router + CORS Middleware                |  |
-|  +--------------------------------------------------------------+  |
-|                              |                                     |
-|  +--------------------------------------------------------------+  |
-|  |                     BUSINESS LAYER                           |  |
-|  |  +---------------+  +-----------------+  +----------------+  |  |
-|  |  | Mailbox Svc   |  | Crawler Service |  | Stats Service  |  |  |
-|  |  +---------------+  +-----------------+  +----------------+  |  |
-|  +--------------------------------------------------------------+  |
-|                              |                                     |
-|  +--------------------------------------------------------------+  |
-|  |                   CRAWLER ENGINE                              |  |
-|  |  +------------+  +------------+  +-------------+              |  |
-|  |  | ATMB       |  | iPost1     |  | Reprocessor |              |  |
-|  |  | Scraper    |  | Scraper    |  |             |              |  |
-|  |  | (goquery)  |  | (chromedp) |  |             |              |  |
-|  |  +-----+------+  +-----+------+  +------+------+              |  |
-|  |        |               |                |                     |  |
-|  |        +-------+-------+----------------+                     |  |
-|  |                v                                              |  |
-|  |        +----------------+                                     |  |
-|  |        | Smarty API     |                                     |  |
-|  |        | Batch Validator|                                     |  |
-|  |        +----------------+                                     |  |
-|  +--------------------------------------------------------------+  |
-|                              |                                     |
-|  +--------------------------------------------------------------+  |
-|  |                   REPOSITORY LAYER                           |  |
-|  |  +--------------+  +------------+  +---------------+         |  |
-|  |  | MailboxRepo  |  | RunRepo    |  | StatsRepo     |         |  |
-|  |  +--------------+  +------------+  +---------------+         |  |
-|  +--------------------------------------------------------------+  |
-+-------------------------------------------------------------------+
-                               |
-                               v
-              +--------------------------------+
-              |        FIRESTORE DATABASE      |
-              |  +----------+ +-------------+  |
-              |  | mailboxes| | crawl_runs  |  |
-              |  +----------+ +-------------+  |
-              |       +---------------+        |
-              |       | system/stats  |        |
-              |       +---------------+        |
-              +--------------------------------+
-```
+
+| Layer | Package | Responsibility |
+|-------|---------|----------------|
+| HTTP | `internal/platform/http` | Gin router, CORS, request parsing, CSV streaming |
+| Crawl | `internal/business/crawler` (+ `ipost1/`) | Discovery, fetch, parse, dedupe by hash, batch upsert, mark-and-sweep, job cancel |
+| Validation | `internal/business/validation` | Priority queues, daily quota, Smarty batches, retries with backoff, 90-day revalidation |
+| Platform | `internal/platform/{smarty,firestore,config}` | Smarty client, Firestore client, 5-level config cascade |
+| Data | `internal/repository` | `MailboxRepository`, `RunRepository`, `ValidationRunRepository`, `StatsRepository` |
 
 ### Project Structure
 
@@ -307,8 +290,9 @@ virtualbox-verifier/
    |     e. Collect in buffer
    |
 5. Every 20 items:
-   |     a. Batch validate with Smarty API (up to 100/request)
-   |     b. BatchUpsert to Firestore
+   |     a. Set validationStatus=pending, priority=high on new/changed records
+   |        (unchanged hash + existing CMRA keeps previous CMRA/RDI)
+   |     b. BatchUpsert to Firestore (no Smarty call here)
    |
 6. Mark-and-Sweep: Set active=false for missing records
    |
@@ -334,7 +318,7 @@ Uses chromedp for Cloudflare bypass:
    |     GET /locations_ajax.php?action=get_mail_centers&state_id={id}
    |     Parse HTML fragment with goquery
    |
-6. Same batch validation & upsert as ATMB
+6. Same pending-status batch upsert and mark-and-sweep as ATMB
 ```
 
 ### Reprocessing Flow
@@ -349,7 +333,7 @@ Re-parse stored HTML without re-fetching (15x faster):
 3. For each batch (100 records):
    |     a. Load rawHTML from document
    |     b. Re-parse with latest parser logic
-   |     c. Optionally re-validate with Smarty
+   |     c. Re-validate with Smarty only if dataHash changed or forceRevalidate
    |     d. BatchUpsert with new parserVersion
 ```
 
@@ -362,6 +346,35 @@ Re-parse stored HTML without re-fetching (15x faster):
 ---
 
 ## 6. Address Validation
+
+### Async Validation Pipeline
+
+> Interactive version: [diagrams/validation-lifecycle.html](diagrams/validation-lifecycle.html).
+
+Validation runs separately from crawling, driven by `ValidationService` (`internal/business/validation`):
+
+| Trigger | When | What it does |
+|---------|------|--------------|
+| Validation worker | Every 5 min, if `ENABLE_VALIDATION_WORKERS=true` | Moves due `retry_scheduled` records back to `pending`, then validates `pending` + `needs_revalidation` by priority |
+| `POST /api/validation/run` | On demand | Validates `pending` + `needs_revalidation` by priority (does not release due retries); run recorded with trigger `manual` |
+| Revalidation checker | Daily 02:00 UTC, if `ENABLE_REVALIDATION_CHECKER=true`, or `POST /api/validation/revalidation/check` | Marks records validated > 90 days ago as `needs_revalidation`; sets priority medium (70–89 days) or low (< 70 days). Thresholds are the configurable `RevalidationInterval` / `RevalidationThreshold` |
+
+The daily budget is split per priority and tracked in `system_config/quota_usage/daily/{date}`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: crawler saves new / changed record
+    pending --> validated: Smarty batch OK
+    pending --> retry_scheduled: transient error (exponential backoff, max 1h)<br/>or quota hit (retry in 24h)
+    retry_scheduled --> pending: nextRetryAt reached
+    pending --> failed: permanent error
+    pending --> manual_review: attempts ≥ MaxRetryAttempts
+    validated --> needs_revalidation: daily check, > 90 days
+    needs_revalidation --> validated: re-validated
+    validated --> pending: crawl finds data hash changed
+```
+
+`needs_revalidation` records that fail follow the same `retry_scheduled` / `failed` / `manual_review` exits as `pending`.
 
 ### Smarty API Integration
 

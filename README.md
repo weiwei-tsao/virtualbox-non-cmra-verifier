@@ -23,6 +23,72 @@ A full-stack application that scrapes, validates, and manages US virtual mailbox
 - **Reprocessing**: Re-parse stored HTML without re-fetching (~2 min vs ~30 min re-crawl)
 - **5-Level Config Cascade**: Code defaults → `config.yaml` → env vars → Firestore DB → per-job overrides
 
+### Architecture
+
+The API process runs two independent pipelines that meet in Firestore: **crawlers write**, **validators enrich**. Crawlers never call Smarty; they save new or changed addresses as `pending`, and the validation service later fills in CMRA/RDI within a daily quota.
+
+```mermaid
+flowchart LR
+    op([Operator]) -->|HTTPS| web[React dashboard<br/>Vite SPA · Nginx]
+    web -->|REST| api[Gin HTTP API<br/>/api/* · CORS]
+
+    subgraph go[Go API process]
+        api -->|start · cancel| crawl[Crawl Service<br/>ATMB · iPost1 · reprocess]
+        api -->|manual run| val[Validation Service<br/>quota · priority · retry]
+        workers[Background workers<br/>every 5 min · daily 02:00 UTC] -.->|tick| val
+    end
+
+    crawl -->|HTTP GET + goquery| atmb[(anytimemailbox.com)]
+    crawl -->|chromedp| ipost1[(iPost1<br/>Cloudflare-protected AJAX)]
+
+    subgraph fs[Firestore]
+        mb[(mailboxes<br/>rawHTML · hash · status)]
+        docs[(crawl_runs · validation_runs<br/>system/stats · system_config)]
+    end
+
+    crawl -->|upsert as pending| mb
+    crawl -->|run status · stats| docs
+    api -->|list · CSV stream| mb
+    val -->|pending → CMRA/RDI| mb
+    val -->|quota · run log| docs
+    val -->|POST ≤100 / batch| smarty[Smarty US Street API<br/>multi-credential]
+```
+
+#### Crawl → validate flow
+
+1. `POST /api/crawl/run` (ATMB) or `POST /api/crawl/ipost1/run` creates a `crawl_runs` doc and starts a 30-minute, cancellable background job.
+2. The crawler loads existing metadata, fetches only new links (ATMB over HTTP, iPost1 through headless Chrome), parses them and computes a `dataHash`.
+3. Records are upserted in batches of 20. New or changed records get `validationStatus=pending` (priority high); unchanged records keep their CMRA/RDI.
+4. Mark-and-sweep sets `active=false` on links no longer at the source, then `system/stats` is recomputed.
+5. The validation worker (every 5 min when `ENABLE_VALIDATION_WORKERS=true`, or `POST /api/validation/run`) picks `pending` and `needs_revalidation` records by priority, sends them to Smarty in batches of up to 100, and records quota usage.
+6. The revalidation checker (daily 02:00 UTC when `ENABLE_REVALIDATION_CHECKER=true`) marks records validated more than 90 days ago as `needs_revalidation`.
+
+#### Validation status lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: crawler saves new / changed record
+    pending --> validated: Smarty batch OK
+    pending --> retry_scheduled: transient error / quota hit
+    retry_scheduled --> pending: nextRetryAt reached
+    pending --> failed: permanent error
+    pending --> manual_review: attempts ≥ max
+    validated --> needs_revalidation: daily check, > 90 days
+    needs_revalidation --> validated: re-validated
+    validated --> pending: crawl finds data hash changed
+```
+
+#### Interactive diagrams
+
+Open these standalone HTML files in a browser (download them or open them from a local clone). They have zoom, light/dark themes, and links from each node to its source lines.
+
+| Diagram | Shows |
+|---------|-------|
+| [System overview](docs/diagrams/system-overview.html) | Components, external sites, Firestore collections and how they connect |
+| [Validation lifecycle](docs/diagrams/validation-lifecycle.html) | Every `validationStatus` and what moves a record between them |
+
+Diagram sources live in [`docs/diagrams/src/`](docs/diagrams/src/) (Archify JSON).
+
 ### Tech Stack
 
 | Layer | Technology |
@@ -170,6 +236,7 @@ go test ./...    # run tests
 |----------|-------------|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System architecture, data models, crawl workflows |
 | [docs/CONTAINERIZATION.md](docs/CONTAINERIZATION.md) | Docker setup, env var reference, troubleshooting |
+| [docs/diagrams/](docs/diagrams/) | Interactive system overview and validation lifecycle diagrams |
 
 ---
 
@@ -189,6 +256,32 @@ go test ./...    # run tests
 - **数据分析**：RDI 分布、州分布、数据源分布图表
 - **重处理**：从存储的 HTML 重新解析，无需重新抓取（约 2 分钟 vs 重爬 30 分钟）
 - **5 级配置层叠**：代码默认值 → `config.yaml` → 环境变量 → Firestore DB → 运行时 per-job 参数
+
+### 架构
+
+API 进程内有两条相互独立的流水线，在 Firestore 中汇合：**爬虫负责写入**，**验证服务负责补全**。爬虫不再调用 Smarty，只把新增或变更的地址保存为 `pending`；之后由验证服务在每日配额内补全 CMRA/RDI。
+
+架构图和状态图见上方英文部分（[Architecture](#architecture)），两张 Mermaid 图在中英文之间通用。
+
+#### 爬取 → 验证流程
+
+1. `POST /api/crawl/run`（ATMB）或 `POST /api/crawl/ipost1/run` 创建 `crawl_runs` 文档，并启动一个最长 30 分钟、可取消的后台任务。
+2. 爬虫先加载已有元数据，只抓取新链接（ATMB 走 HTTP，iPost1 走 headless Chrome），解析后计算 `dataHash`。
+3. 每 20 条批量写入。新增或变更的记录设为 `validationStatus=pending`（高优先级）；未变化的记录保留原有 CMRA/RDI。
+4. 标记清除（mark-and-sweep）把源站已消失的链接设为 `active=false`，随后重新计算 `system/stats`。
+5. 验证 Worker（设置 `ENABLE_VALIDATION_WORKERS=true` 后每 5 分钟运行，或调用 `POST /api/validation/run`）按优先级读取 `pending` 和 `needs_revalidation` 记录，每批最多 100 条发送给 Smarty，并记录配额用量。
+6. 重验检查器（设置 `ENABLE_REVALIDATION_CHECKER=true` 后每天 02:00 UTC 运行）把 90 天前验证过的记录标记为 `needs_revalidation`。
+
+#### 交互式图表
+
+以下为独立 HTML 文件，请在浏览器中打开（下载或在本地克隆中打开），支持缩放、明暗主题，节点可跳转到对应源码行。
+
+| 图表 | 内容 |
+|------|------|
+| [系统总览](docs/diagrams/system-overview.html) | 组件、外部站点、Firestore 集合及其连接关系 |
+| [验证状态生命周期](docs/diagrams/validation-lifecycle.html) | 所有 `validationStatus` 及状态间的转换条件 |
+
+图表源文件位于 [`docs/diagrams/src/`](docs/diagrams/src/)（Archify JSON）。
 
 ### 技术栈
 
@@ -337,6 +430,7 @@ go test ./...    # 运行测试
 |------|------|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 系统架构、数据模型、爬取流程 |
 | [docs/CONTAINERIZATION.md](docs/CONTAINERIZATION.md) | Docker 配置、完整环境变量参考、故障排查 |
+| [docs/diagrams/](docs/diagrams/) | 交互式系统总览图与验证状态生命周期图 |
 
 ---
 
