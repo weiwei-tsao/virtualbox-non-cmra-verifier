@@ -5262,7 +5262,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         </g>
         <g data-graph-role="automatic-crossover" style="--step:7">
           <path data-graph-role="automatic-crossover-underlay" d="M 670.3 70 L 670.3 52 Q 670.3 40 658.3 40 L 401.8 40 Q 389.8 40 389.8 52 L 389.8 70" fill="none" stroke="var(--mask)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
-          <path data-edge-from="validated" data-edge-to="pending" data-edge-label="crawl: data hash changed" data-edge-key="7" data-edge-id="validated-pending" data-composition-points="670.3,70;670.3,40;389.8,40;389.8,70" data-composition-crossover="halo" data-composition-independent="true" d="M 670.3 70 L 670.3 52 Q 670.3 40 658.3 40 L 401.8 40 Q 389.8 40 389.8 52 L 389.8 70" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.2" marker-end="url(#arrowhead)"/>
+          <path data-edge-from="validated" data-edge-to="pending" data-edge-label="iPost1 crawl: data changed" data-edge-key="7" data-edge-id="validated-pending" data-composition-points="670.3,70;670.3,40;389.8,40;389.8,70" data-composition-crossover="halo" data-composition-independent="true" d="M 670.3 70 L 670.3 52 Q 670.3 40 658.3 40 L 401.8 40 Q 389.8 40 389.8 52 L 389.8 70" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.2" marker-end="url(#arrowhead)"/>
         </g>
 
 
@@ -5375,9 +5375,9 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <rect x="798" y="211" width="84" height="16" rx="4" class="c-mask"/>
           <text x="840" y="222.5" class="t-muted" font-size="10" text-anchor="middle">re-validated</text>
         </g>
-        <g data-detail="context" data-edge-from="validated" data-edge-to="pending" data-edge-label="crawl: data hash changed" data-edge-key="7" data-edge-id="validated-pending">
-          <rect x="452.04999999999995" y="32" width="156" height="16" rx="4" class="c-mask"/>
-          <text x="530.05" y="43.5" class="t-muted" font-size="10" text-anchor="middle">crawl: data hash changed</text>
+        <g data-detail="context" data-edge-from="validated" data-edge-to="pending" data-edge-label="iPost1 crawl: data changed" data-edge-key="7" data-edge-id="validated-pending">
+          <rect x="446.04999999999995" y="32" width="168" height="16" rx="4" class="c-mask"/>
+          <text x="530.05" y="43.5" class="t-muted" font-size="10" text-anchor="middle">iPost1 crawl: data changed</text>
         </g>
 
         <!-- Legend -->
@@ -5591,7 +5591,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <h3>Who moves records</h3>
         </div>
         <ul>
-          <li>Crawlers write pending (priority high) for new or changed data</li>
+          <li>Crawlers write pending (priority high) for new records, and for changed iPost1 records</li>
           <li>Validation worker runs every 5 min, or via POST /api/validation/run</li>
           <li>Revalidation checker runs daily at 02:00 UTC</li>
         </ul>

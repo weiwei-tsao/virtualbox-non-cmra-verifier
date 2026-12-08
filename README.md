@@ -19,9 +19,9 @@ A full-stack application that scrapes, validates, and manages US virtual mailbox
 - **Async Validation Workers**: Background worker processes pending validations every 5 minutes; daily re-validation checker marks stale addresses (configurable via feature flags)
 - **Validation Lifecycle**: Per-address state machine — `pending → validated / failed / retry_scheduled / needs_revalidation / manual_review`
 - **Dashboard**: Filter by state, CMRA, RDI, source; CSV export with dynamic filenames
-- **Analytics**: Charts for RDI distribution, state breakdown, source distribution
+- **Analytics**: Per-state bar chart, switchable between total count, average price, RDI (commercial / residential) and source
 - **Reprocessing**: Re-parse stored HTML without re-fetching (~2 min vs ~30 min re-crawl)
-- **5-Level Config Cascade**: Code defaults → `config.yaml` → env vars → Firestore DB → per-job overrides
+- **Layered Crawler Config**: Code defaults → `config.yaml` (API working dir) → `CRAWLER_*` env vars → Firestore `system_config/crawler_config`. A per-job override helper exists in code but no endpoint uses it yet
 
 ### Architecture
 
@@ -56,10 +56,12 @@ flowchart LR
 
 #### Crawl → validate flow
 
-1. `POST /api/crawl/run` (ATMB) or `POST /api/crawl/ipost1/run` creates a `crawl_runs` doc and starts a 30-minute, cancellable background job.
-2. The crawler loads existing metadata, fetches only new links (ATMB over HTTP, iPost1 through headless Chrome), parses them and computes a `dataHash`.
-3. Records are upserted in batches of 20. New or changed records get `validationStatus=pending` (priority high); unchanged records keep their CMRA/RDI.
-4. Mark-and-sweep sets `active=false` on links no longer at the source, then `system/stats` is recomputed.
+1. `POST /api/crawl/run` (ATMB) or `POST /api/crawl/ipost1/run` creates a `crawl_runs` doc and starts a background job (30-minute timeout, cancellable).
+2. Fetching differs by source:
+   - **ATMB**: expands seed listing pages (`/l/usa…`) into detail links, then fetches and parses **only links not already stored**, one at a time over HTTP. Existing links are counted as skipped and never re-fetched, so changes on an existing ATMB page are not detected by a crawl.
+   - **iPost1**: headless Chrome loads every state's locations each run; a record is skipped only if its `dataHash` is unchanged and it already has CMRA.
+3. Records to save get `validationStatus=pending` (priority high) and are upserted in batches of 20. Nothing calls Smarty during a crawl.
+4. Mark-and-sweep sets `active=false` on links no longer at the source (ATMB also re-activates links that reappear), then `system/stats` is recomputed.
 5. The validation worker (every 5 min when `ENABLE_VALIDATION_WORKERS=true`, or `POST /api/validation/run`) picks `pending` and `needs_revalidation` records by priority, sends them to Smarty in batches of up to 100, and records quota usage.
 6. The revalidation checker (daily 02:00 UTC when `ENABLE_REVALIDATION_CHECKER=true`) marks records validated more than 90 days ago as `needs_revalidation`.
 
@@ -75,7 +77,7 @@ stateDiagram-v2
     pending --> manual_review: attempts ≥ max
     validated --> needs_revalidation: daily check, > 90 days
     needs_revalidation --> validated: re-validated
-    validated --> pending: crawl finds data hash changed
+    validated --> pending: iPost1 crawl finds changed data
 ```
 
 #### Interactive diagrams
@@ -93,7 +95,7 @@ Diagram sources live in [`docs/diagrams/src/`](docs/diagrams/src/) (Archify JSON
 
 | Layer | Technology |
 |-------|------------|
-| Frontend | React 19 + TypeScript + Vite + TanStack Query |
+| Frontend | React 19 + TypeScript + Vite + TanStack Query + Recharts + Tailwind (CDN) |
 | Backend | Go 1.25 + Gin Framework |
 | Database | Firebase Firestore |
 | Validation | Smarty Street API |
@@ -118,7 +120,9 @@ See [docs/CONTAINERIZATION.md](docs/CONTAINERIZATION.md) for the full Docker gui
 
 #### Option B — Local Development
 
-The quickest way is the included `start.sh` (or `make start`), which auto-creates `apps/api/.env.local` if missing, installs dependencies, and starts both services concurrently:
+Prerequisites: Go 1.25+, Node + pnpm, and a Firebase project with a service-account key. Firestore has no mock mode: the API pings Firestore at startup and exits if the project ID or credentials are wrong, even with `SMARTY_MOCK=true`.
+
+The quickest way is the included `start.sh` (or `make start`), which auto-creates `apps/api/.env.local` if missing (with `SMARTY_MOCK=true` and placeholder Firebase values you must replace), installs dependencies, and starts both services concurrently:
 
 ```bash
 ./start.sh
@@ -159,18 +163,18 @@ pnpm dev:web    # Vite dev server on :5173
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/api/mailboxes` | List with filters (`state`, `cmra`, `rdi`, `source`, `active`) and pagination |
-| GET | `/api/mailboxes/export` | Streaming CSV export with dynamic filename |
+| GET | `/api/mailboxes` | List with filters (`state`, `cmra`, `rdi`, `source`, `active`) and pagination (`page`, `pageSize`, default 50) |
+| GET | `/api/mailboxes/export` | Streaming CSV export with dynamic filename; same filters, defaults to `active=true` |
 | GET | `/api/stats` | Dashboard metrics (reads 1 singleton document) |
-| POST | `/api/stats/refresh` | Recompute and save aggregate stats |
+| POST | `/api/stats/refresh` | Recompute and save aggregate stats (reads every mailbox document) |
 
 **Crawl Jobs**
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/api/crawl/run` | Start ATMB crawl (body: `{"links":[...]}`) |
+| POST | `/api/crawl/run` | Start ATMB crawl. A JSON body is required: `{}` uses `CRAWL_LINK_SEEDS`, or pass `{"links":[...]}` |
 | POST | `/api/crawl/ipost1/run` | Start iPost1 crawl (headless Chrome) |
-| POST | `/api/crawl/reprocess` | Re-parse from stored HTML (body: `{"onlyOutdated":true}`) |
+| POST | `/api/crawl/reprocess` | Re-parse from stored HTML. Body: `onlyOutdated`, optional `targetVersion`, `forceRevalidate` (calls Smarty directly) |
 | GET | `/api/crawl/status?runId=X` | Poll job status |
 | GET | `/api/crawl/runs` | Job history (last 20) |
 | POST | `/api/crawl/runs/:runId/cancel` | Cancel a running job |
@@ -179,11 +183,11 @@ pnpm dev:web    # Vite dev server on :5173
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/api/validation/run` | Trigger manual validation of pending addresses |
-| GET | `/api/validation/stats` | Validation status breakdown by state |
+| POST | `/api/validation/run` | Start validation of `pending` / `needs_revalidation` addresses in the background; returns immediately |
+| GET | `/api/validation/stats` | Count of mailboxes per validation status |
 | GET | `/api/validation/runs` | Validation run history (last 20) |
 | GET | `/api/validation/runs/:runId` | Single validation run detail |
-| POST | `/api/validation/revalidation/check` | Mark addresses needing re-validation |
+| POST | `/api/validation/revalidation/check` | Run the revalidation check now (synchronous) and return its counts |
 
 ### Environment Variables
 
@@ -192,9 +196,9 @@ pnpm dev:web    # Vite dev server on :5173
 | Variable | Description |
 |----------|-------------|
 | `FIREBASE_PROJECT_ID` | Firebase project ID |
-| `FIREBASE_CREDS_BASE64` | service-account.json as Base64 (production) |
+| `FIREBASE_CREDS_BASE64` | service-account.json as Base64 (production). One of this or `FIREBASE_CREDS_FILE` is required |
 | `FIREBASE_CREDS_FILE` | Path to service-account.json (local dev) |
-| `SMARTY_AUTH_ID` | Smarty auth ID(s), comma-separated for multiple accounts |
+| `SMARTY_AUTH_ID` | Smarty auth ID(s), comma-separated for multiple accounts. Not required when `SMARTY_MOCK=true` |
 | `SMARTY_AUTH_TOKEN` | Smarty auth token(s), must match ID count |
 
 **Optional — Server**
@@ -206,8 +210,8 @@ pnpm dev:web    # Vite dev server on :5173
 | `ALLOWED_ORIGINS` | — | CORS allowed origins, comma-separated |
 | `SMARTY_MOCK` | `false` | Skip real API calls; returns CMRA=Y, RDI=Commercial |
 | `CRAWL_LINK_SEEDS` | — | ATMB seed URLs, comma-separated |
-| `CRAWLER_CONCURRENCY` | `5` | Concurrent ATMB worker count (Render free tier limit: 5) |
-| `USE_AGGRESSIVE_SCRAPING` | `true` | Enable mark-and-sweep deactivation |
+| `CRAWLER_CONCURRENCY` | `5` | Parsed but **currently unused**: ATMB pages are fetched sequentially |
+| `USE_AGGRESSIVE_SCRAPING` | `true` | Parsed but **currently unused**: pre-check and mark-and-sweep always run |
 | `ENABLE_VALIDATION_WORKERS` | `false` | Run background validation every 5 minutes |
 | `ENABLE_REVALIDATION_CHECKER` | `false` | Daily check at 02:00 UTC for stale addresses |
 
@@ -222,6 +226,20 @@ go vet ./...     # static analysis
 go test ./...    # run tests
 ```
 
+### Make Targets
+
+Run `make help` for the full list. Common ones:
+
+| Target | Does |
+|--------|------|
+| `make start` | Run `start.sh` (API + web) |
+| `make api-server` / `make api-test` | Run the API / its tests |
+| `make check-firestore` / `make check-rdi` | Inspect Firestore data / RDI distribution |
+| `make migrate-*` | One-off data migrations (`*-dry` variants preview only) |
+| `make force-revalidate` | Mark up to 1000 addresses as `needs_revalidation` |
+| `make fix-phantom-runs` | Repair validation runs stuck in `running` |
+| `make docker-up` / `make docker-logs` / `make docker-down` | Docker Compose lifecycle |
+
 ### Deployment
 
 | Service | Platform | Notes |
@@ -229,6 +247,7 @@ go test ./...    # run tests
 | Frontend | Vercel | Set `VITE_API_BASE_URL` to the backend public URL |
 | Backend | Render | Build: `cd apps/api && go build -o server ./cmd/server/main.go` |
 | Database | Firebase Firestore | Free tier: 50K reads / 20K writes per day |
+| Self-hosted | Docker Compose | `apps/api/Dockerfile` (Chromium included) + `apps/web/Dockerfile` (Nginx); see [docs/CONTAINERIZATION.md](docs/CONTAINERIZATION.md) |
 
 ### Documentation
 
@@ -253,9 +272,9 @@ go test ./...    # run tests
 - **异步验证 Worker**：后台 Worker 每 5 分钟处理 pending 地址；每日重验检查器标记过期地址（通过 feature flag 控制）
 - **验证生命周期**：每个地址有独立状态机 —— `pending → validated / failed / retry_scheduled / needs_revalidation / manual_review`
 - **管理面板**：按州、CMRA、RDI、数据源过滤；CSV 动态文件名导出
-- **数据分析**：RDI 分布、州分布、数据源分布图表
+- **数据分析**：按州柱状图，可切换总数、平均价格、RDI（商业 / 住宅）和数据源
 - **重处理**：从存储的 HTML 重新解析，无需重新抓取（约 2 分钟 vs 重爬 30 分钟）
-- **5 级配置层叠**：代码默认值 → `config.yaml` → 环境变量 → Firestore DB → 运行时 per-job 参数
+- **分层爬虫配置**：代码默认值 → `config.yaml`（API 工作目录）→ `CRAWLER_*` 环境变量 → Firestore `system_config/crawler_config`。代码中有 per-job 覆盖函数，但目前没有任何端点调用
 
 ### 架构
 
@@ -265,10 +284,12 @@ API 进程内有两条相互独立的流水线，在 Firestore 中汇合：**爬
 
 #### 爬取 → 验证流程
 
-1. `POST /api/crawl/run`（ATMB）或 `POST /api/crawl/ipost1/run` 创建 `crawl_runs` 文档，并启动一个最长 30 分钟、可取消的后台任务。
-2. 爬虫先加载已有元数据，只抓取新链接（ATMB 走 HTTP，iPost1 走 headless Chrome），解析后计算 `dataHash`。
-3. 每 20 条批量写入。新增或变更的记录设为 `validationStatus=pending`（高优先级）；未变化的记录保留原有 CMRA/RDI。
-4. 标记清除（mark-and-sweep）把源站已消失的链接设为 `active=false`，随后重新计算 `system/stats`。
+1. `POST /api/crawl/run`（ATMB）或 `POST /api/crawl/ipost1/run` 创建 `crawl_runs` 文档，并启动后台任务（30 分钟超时，可取消）。
+2. 两个数据源的抓取方式不同：
+   - **ATMB**：先把种子列表页（`/l/usa…`）展开为详情链接，然后**只抓取数据库中尚不存在的链接**，通过 HTTP 逐个抓取解析。已有链接计为跳过且不会重新抓取，因此已有 ATMB 页面的内容变化不会被爬虫发现。
+   - **iPost1**：每次通过 headless Chrome 加载所有州的地点；只有 `dataHash` 未变且已有 CMRA 的记录才会跳过。
+3. 需要保存的记录设为 `validationStatus=pending`（高优先级），每 20 条批量写入。爬取过程中不调用 Smarty。
+4. 标记清除（mark-and-sweep）把源站已消失的链接设为 `active=false`（ATMB 还会重新激活再次出现的链接），随后重新计算 `system/stats`。
 5. 验证 Worker（设置 `ENABLE_VALIDATION_WORKERS=true` 后每 5 分钟运行，或调用 `POST /api/validation/run`）按优先级读取 `pending` 和 `needs_revalidation` 记录，每批最多 100 条发送给 Smarty，并记录配额用量。
 6. 重验检查器（设置 `ENABLE_REVALIDATION_CHECKER=true` 后每天 02:00 UTC 运行）把 90 天前验证过的记录标记为 `needs_revalidation`。
 
@@ -287,7 +308,7 @@ API 进程内有两条相互独立的流水线，在 Firestore 中汇合：**爬
 
 | 层级 | 技术 |
 |------|------|
-| 前端 | React 19 + TypeScript + Vite + TanStack Query |
+| 前端 | React 19 + TypeScript + Vite + TanStack Query + Recharts + Tailwind（CDN）|
 | 后端 | Go 1.25 + Gin 框架 |
 | 数据库 | Firebase Firestore |
 | 验证 | Smarty Street API |
@@ -312,7 +333,9 @@ docker compose up --build
 
 #### 方式 B — 本地开发
 
-最简单的方式是使用根目录的 `start.sh`（或 `make start`），会自动创建 `apps/api/.env.local`、安装依赖并并行启动两个服务：
+前置条件：Go 1.25+、Node + pnpm，以及带服务账号密钥的 Firebase 项目。Firestore 没有 mock 模式：API 启动时会 ping Firestore，项目 ID 或凭证错误会直接退出，即使设置了 `SMARTY_MOCK=true`。
+
+最简单的方式是使用根目录的 `start.sh`（或 `make start`），会自动创建 `apps/api/.env.local`（默认 `SMARTY_MOCK=true`，Firebase 为占位值，需要替换）、安装依赖并并行启动两个服务：
 
 ```bash
 ./start.sh
@@ -353,18 +376,18 @@ pnpm dev:web    # Vite 开发服务器，端口 5173
 
 | 方法 | 端点 | 说明 |
 |------|------|------|
-| GET | `/api/mailboxes` | 列表查询（支持 `state`、`cmra`、`rdi`、`source`、`active` 过滤和分页）|
-| GET | `/api/mailboxes/export` | 流式 CSV 导出，动态文件名 |
+| GET | `/api/mailboxes` | 列表查询（支持 `state`、`cmra`、`rdi`、`source`、`active` 过滤，分页 `page`、`pageSize` 默认 50）|
+| GET | `/api/mailboxes/export` | 流式 CSV 导出，动态文件名；过滤参数相同，默认 `active=true` |
 | GET | `/api/stats` | 仪表盘统计（读取 1 个单例文档）|
-| POST | `/api/stats/refresh` | 重新计算并保存统计数据 |
+| POST | `/api/stats/refresh` | 重新计算并保存统计数据（会读取全部邮箱文档）|
 
 **爬取任务**
 
 | 方法 | 端点 | 说明 |
 |------|------|------|
-| POST | `/api/crawl/run` | 启动 ATMB 爬虫（body: `{"links":[...]}`）|
+| POST | `/api/crawl/run` | 启动 ATMB 爬虫。必须带 JSON body：`{}` 使用 `CRAWL_LINK_SEEDS`，或传 `{"links":[...]}` |
 | POST | `/api/crawl/ipost1/run` | 启动 iPost1 爬虫（使用 headless Chrome）|
-| POST | `/api/crawl/reprocess` | 从存储的 HTML 重新解析（body: `{"onlyOutdated":true}`）|
+| POST | `/api/crawl/reprocess` | 从存储的 HTML 重新解析。Body：`onlyOutdated`，可选 `targetVersion`、`forceRevalidate`（直接调用 Smarty）|
 | GET | `/api/crawl/status?runId=X` | 轮询任务状态 |
 | GET | `/api/crawl/runs` | 任务历史（最近 20 条）|
 | POST | `/api/crawl/runs/:runId/cancel` | 取消正在运行的任务 |
@@ -373,11 +396,11 @@ pnpm dev:web    # Vite 开发服务器，端口 5173
 
 | 方法 | 端点 | 说明 |
 |------|------|------|
-| POST | `/api/validation/run` | 手动触发 pending 地址验证 |
-| GET | `/api/validation/stats` | 验证状态分布统计 |
+| POST | `/api/validation/run` | 在后台验证 `pending` / `needs_revalidation` 地址，立即返回 |
+| GET | `/api/validation/stats` | 各验证状态的邮箱数量 |
 | GET | `/api/validation/runs` | 验证任务历史（最近 20 条）|
 | GET | `/api/validation/runs/:runId` | 单条验证任务详情 |
-| POST | `/api/validation/revalidation/check` | 标记需要重验的地址 |
+| POST | `/api/validation/revalidation/check` | 立即执行重验检查（同步）并返回统计 |
 
 ### 环境变量
 
@@ -386,9 +409,9 @@ pnpm dev:web    # Vite 开发服务器，端口 5173
 | 变量 | 说明 |
 |------|------|
 | `FIREBASE_PROJECT_ID` | Firebase 项目 ID |
-| `FIREBASE_CREDS_BASE64` | service-account.json 的 Base64 编码（生产环境）|
+| `FIREBASE_CREDS_BASE64` | service-account.json 的 Base64 编码（生产环境）。与 `FIREBASE_CREDS_FILE` 二选一，必须提供一个 |
 | `FIREBASE_CREDS_FILE` | service-account.json 文件路径（本地开发）|
-| `SMARTY_AUTH_ID` | Smarty 认证 ID，多账号用逗号分隔 |
+| `SMARTY_AUTH_ID` | Smarty 认证 ID，多账号用逗号分隔。`SMARTY_MOCK=true` 时可不填 |
 | `SMARTY_AUTH_TOKEN` | Smarty 认证令牌，数量必须与 ID 一致 |
 
 **可选 — 服务器**
@@ -400,8 +423,8 @@ pnpm dev:web    # Vite 开发服务器，端口 5173
 | `ALLOWED_ORIGINS` | — | CORS 允许来源，逗号分隔 |
 | `SMARTY_MOCK` | `false` | 跳过真实 API，返回 CMRA=Y、RDI=Commercial |
 | `CRAWL_LINK_SEEDS` | — | ATMB 种子 URL，逗号分隔 |
-| `CRAWLER_CONCURRENCY` | `5` | ATMB 并发 worker 数（Render 免费版限制为 5）|
-| `USE_AGGRESSIVE_SCRAPING` | `true` | 启用标记清除（mark-and-sweep）下架策略 |
+| `CRAWLER_CONCURRENCY` | `5` | 会被解析但**目前未使用**：ATMB 页面按顺序抓取 |
+| `USE_AGGRESSIVE_SCRAPING` | `true` | 会被解析但**目前未使用**：预检查和标记清除总是执行 |
 | `ENABLE_VALIDATION_WORKERS` | `false` | 每 5 分钟自动验证 pending 地址 |
 | `ENABLE_REVALIDATION_CHECKER` | `false` | 每天 02:00 UTC 检查并标记过期地址 |
 
@@ -416,6 +439,20 @@ go vet ./...     # 静态分析
 go test ./...    # 运行测试
 ```
 
+### Make 命令
+
+完整列表见 `make help`。常用命令：
+
+| 命令 | 作用 |
+|------|------|
+| `make start` | 运行 `start.sh`（API + 前端）|
+| `make api-server` / `make api-test` | 启动 API / 运行测试 |
+| `make check-firestore` / `make check-rdi` | 检查 Firestore 数据 / RDI 分布 |
+| `make migrate-*` | 一次性数据迁移（`*-dry` 仅预览）|
+| `make force-revalidate` | 将最多 1000 条地址标记为 `needs_revalidation` |
+| `make fix-phantom-runs` | 修复卡在 `running` 的验证任务 |
+| `make docker-up` / `make docker-logs` / `make docker-down` | Docker Compose 启停与日志 |
+
 ### 部署
 
 | 服务 | 平台 | 说明 |
@@ -423,6 +460,7 @@ go test ./...    # 运行测试
 | 前端 | Vercel | 设置 `VITE_API_BASE_URL` 为后端公网地址 |
 | 后端 | Render | 构建命令：`cd apps/api && go build -o server ./cmd/server/main.go` |
 | 数据库 | Firebase Firestore | 免费额度：50K 读取 / 20K 写入每天 |
+| 自托管 | Docker Compose | `apps/api/Dockerfile`（内含 Chromium）+ `apps/web/Dockerfile`（Nginx），见 [docs/CONTAINERIZATION.md](docs/CONTAINERIZATION.md) |
 
 ### 文档
 

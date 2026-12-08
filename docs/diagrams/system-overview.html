@@ -5703,9 +5703,9 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <h3>Crawl writes, never validates</h3>
         </div>
         <ul>
-          <li>New or changed records saved with validationStatus=pending, priority high</li>
-          <li>Unchanged hash + existing CMRA keeps prior CMRA/RDI</li>
-          <li>Mark-and-sweep soft-deletes links gone from source</li>
+          <li>ATMB fetches only links not yet stored; existing pages are never re-fetched</li>
+          <li>iPost1 reloads all locations and skips unchanged hash + existing CMRA</li>
+          <li>Records to save get validationStatus=pending; mark-and-sweep deactivates missing links</li>
         </ul>
       </div>
 

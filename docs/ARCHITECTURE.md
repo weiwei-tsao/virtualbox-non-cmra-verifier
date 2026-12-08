@@ -278,23 +278,22 @@ virtualbox-verifier/
    |
 2. Create CrawlRun (status=running)
    |
-3. FetchAllMetadata() - Load existing hashes for deduplication
+3. Discovery: expand seed listing pages (/l/usa...) into detail links
    |
-4. Worker Pool (5 concurrent workers)
+4. PreCheckLinks() via FetchAllMetadata():
+   |     new links      -> fetch
+   |     existing links -> skip (never re-fetched; changes are not detected)
+   |     inactive links that reappear -> reactivate
+   |     stored links missing from source -> deactivate
    |
-   +---> For each location URL:
-   |     a. Fetch HTML (20s timeout, 3 retries)
+5. For each NEW link, sequentially (no worker pool; Orchestrator is unused):
+   |     a. Fetch HTML (20s timeout, 3 attempts)
    |     b. Parse with goquery (name, address, price)
-   |     c. Compute dataHash
-   |     d. Skip if hash unchanged AND has CMRA
-   |     e. Collect in buffer
+   |     c. Compute dataHash, store rawHTML + parserVersion
+   |     d. Set validationStatus=pending, priority=high
+   |     e. Every 20 items: BatchUpsert to Firestore (no Smarty call here)
    |
-5. Every 20 items:
-   |     a. Set validationStatus=pending, priority=high on new/changed records
-   |        (unchanged hash + existing CMRA keeps previous CMRA/RDI)
-   |     b. BatchUpsert to Firestore (no Smarty call here)
-   |
-6. Mark-and-Sweep: Set active=false for missing records
+6. Mark-and-Sweep: BulkSetActive(true) for reactivated, (false) for missing
    |
 7. Aggregate system stats
    |
@@ -318,7 +317,10 @@ Uses chromedp for Cloudflare bypass:
    |     GET /locations_ajax.php?action=get_mail_centers&state_id={id}
    |     Parse HTML fragment with goquery
    |
-6. Same pending-status batch upsert and mark-and-sweep as ATMB
+6. Clean addresses, compute dataHash; skip if hash unchanged AND has CMRA,
+   |  otherwise set validationStatus=pending and BatchUpsert every 20 items
+   |
+7. Mark-and-Sweep: set active=false for iPost1 records not seen this run
 ```
 
 ### Reprocessing Flow
@@ -371,7 +373,7 @@ stateDiagram-v2
     pending --> manual_review: attempts ≥ MaxRetryAttempts
     validated --> needs_revalidation: daily check, > 90 days
     needs_revalidation --> validated: re-validated
-    validated --> pending: crawl finds data hash changed
+    validated --> pending: iPost1 crawl finds changed data
 ```
 
 `needs_revalidation` records that fail follow the same `retry_scheduled` / `failed` / `manual_review` exits as `pending`.

@@ -3,7 +3,7 @@
   "diagram_type": "lifecycle",
   "meta": {
     "title": "Mailbox Validation Status Lifecycle",
-    "output": ".archify/lifecycle-validation-status-20261207-205631/validation-lifecycle.html",
+    "output": ".archify/lifecycle-validation-status-20261207-210314/validation-lifecycle.html",
     "locale": "en",
     "quality_profile": "showcase",
     "repository": {
@@ -12,34 +12,194 @@
       "revision": "762aa864eec2586296c1a98b5b3fabf0d59234e6"
     }
   },
-  "mainPath": ["pending", "validated"],
+  "mainPath": [
+    "pending",
+    "validated"
+  ],
   "states": [
-    { "id": "pending", "type": "start", "label": "pending", "sublabel": "new or changed record", "tag": "crawler writes", "step": "01",
-      "sources": [ { "path": "apps/api/internal/business/crawler/scraper.go", "line": 185, "end_line": 203 }, { "path": "apps/api/internal/business/validation/service.go", "line": 247, "end_line": 302 } ] },
-    { "id": "validated", "type": "success", "label": "validated", "sublabel": "CMRA + RDI stored", "tag": "Smarty OK", "step": "02",
-      "sources": [ { "path": "apps/api/internal/business/validation/batch_handler.go", "line": 67, "end_line": 95 }, { "path": "apps/api/internal/business/validation/service.go", "line": 303, "end_line": 333 } ] },
-    { "id": "retry_scheduled", "type": "waiting", "label": "retry_scheduled", "sublabel": "waits for nextRetryAt", "tag": "backoff",
-      "sources": [ { "path": "apps/api/internal/business/validation/service.go", "line": 378, "end_line": 393 }, { "path": "apps/api/internal/business/validation/service.go", "line": 420, "end_line": 455 } ] },
-    { "id": "failed", "type": "failure", "label": "failed", "sublabel": "permanent error", "tag": "terminal",
-      "sources": [ { "path": "apps/api/internal/business/validation/service.go", "line": 372, "end_line": 376 } ] },
-    { "id": "manual_review", "type": "neutral", "label": "manual_review", "sublabel": "max attempts reached", "tag": "parked",
-      "sources": [ { "path": "apps/api/internal/business/validation/service.go", "line": 384, "end_line": 387 } ] },
-    { "id": "needs_revalidation", "type": "waiting", "label": "needs_revalidation", "sublabel": "validated > 90 days ago", "tag": "priority high",
-      "sources": [ { "path": "apps/api/internal/business/validation/revalidation_checker.go", "line": 77, "end_line": 108 } ] }
+    {
+      "id": "pending",
+      "type": "start",
+      "label": "pending",
+      "sublabel": "new or changed record",
+      "tag": "crawler writes",
+      "step": "01",
+      "sources": [
+        {
+          "path": "apps/api/internal/business/crawler/scraper.go",
+          "line": 185,
+          "end_line": 203
+        },
+        {
+          "path": "apps/api/internal/business/validation/service.go",
+          "line": 247,
+          "end_line": 302
+        }
+      ]
+    },
+    {
+      "id": "validated",
+      "type": "success",
+      "label": "validated",
+      "sublabel": "CMRA + RDI stored",
+      "tag": "Smarty OK",
+      "step": "02",
+      "sources": [
+        {
+          "path": "apps/api/internal/business/validation/batch_handler.go",
+          "line": 67,
+          "end_line": 95
+        },
+        {
+          "path": "apps/api/internal/business/validation/service.go",
+          "line": 303,
+          "end_line": 333
+        }
+      ]
+    },
+    {
+      "id": "retry_scheduled",
+      "type": "waiting",
+      "label": "retry_scheduled",
+      "sublabel": "waits for nextRetryAt",
+      "tag": "backoff",
+      "sources": [
+        {
+          "path": "apps/api/internal/business/validation/service.go",
+          "line": 378,
+          "end_line": 393
+        },
+        {
+          "path": "apps/api/internal/business/validation/service.go",
+          "line": 420,
+          "end_line": 455
+        }
+      ]
+    },
+    {
+      "id": "failed",
+      "type": "failure",
+      "label": "failed",
+      "sublabel": "permanent error",
+      "tag": "terminal",
+      "sources": [
+        {
+          "path": "apps/api/internal/business/validation/service.go",
+          "line": 372,
+          "end_line": 376
+        }
+      ]
+    },
+    {
+      "id": "manual_review",
+      "type": "neutral",
+      "label": "manual_review",
+      "sublabel": "max attempts reached",
+      "tag": "parked",
+      "sources": [
+        {
+          "path": "apps/api/internal/business/validation/service.go",
+          "line": 384,
+          "end_line": 387
+        }
+      ]
+    },
+    {
+      "id": "needs_revalidation",
+      "type": "waiting",
+      "label": "needs_revalidation",
+      "sublabel": "validated > 90 days ago",
+      "tag": "priority high",
+      "sources": [
+        {
+          "path": "apps/api/internal/business/validation/revalidation_checker.go",
+          "line": 77,
+          "end_line": 108
+        }
+      ]
+    }
   ],
   "transitions": [
-    { "id": "pending-validated", "from": "pending", "to": "validated", "label": "Smarty batch OK", "variant": "emphasis" },
-    { "id": "pending-retry", "from": "pending", "to": "retry_scheduled", "label": "transient / quota", "note": "quota errors wait 24h and keep the attempt count" },
-    { "id": "retry-pending", "from": "retry_scheduled", "to": "pending", "label": "retry time reached" },
-    { "id": "pending-failed", "from": "pending", "to": "failed", "label": "permanent error", "variant": "security" },
-    { "id": "pending-manual", "from": "pending", "to": "manual_review", "label": "attempts ≥ max" },
-    { "id": "validated-stale", "from": "validated", "to": "needs_revalidation", "label": "daily check: > 90 days", "variant": "dashed" },
-    { "id": "stale-validated", "from": "needs_revalidation", "to": "validated", "label": "re-validated" },
-    { "id": "validated-pending", "from": "validated", "to": "pending", "label": "crawl: data hash changed" }
+    {
+      "id": "pending-validated",
+      "from": "pending",
+      "to": "validated",
+      "label": "Smarty batch OK",
+      "variant": "emphasis"
+    },
+    {
+      "id": "pending-retry",
+      "from": "pending",
+      "to": "retry_scheduled",
+      "label": "transient / quota",
+      "note": "quota errors wait 24h and keep the attempt count"
+    },
+    {
+      "id": "retry-pending",
+      "from": "retry_scheduled",
+      "to": "pending",
+      "label": "retry time reached"
+    },
+    {
+      "id": "pending-failed",
+      "from": "pending",
+      "to": "failed",
+      "label": "permanent error",
+      "variant": "security"
+    },
+    {
+      "id": "pending-manual",
+      "from": "pending",
+      "to": "manual_review",
+      "label": "attempts ≥ max"
+    },
+    {
+      "id": "validated-stale",
+      "from": "validated",
+      "to": "needs_revalidation",
+      "label": "daily check: > 90 days",
+      "variant": "dashed"
+    },
+    {
+      "id": "stale-validated",
+      "from": "needs_revalidation",
+      "to": "validated",
+      "label": "re-validated"
+    },
+    {
+      "id": "validated-pending",
+      "from": "validated",
+      "to": "pending",
+      "label": "iPost1 crawl: data changed"
+    }
   ],
   "cards": [
-    { "dot": "cyan", "title": "Who moves records", "items": ["Crawlers write pending (priority high) for new or changed data", "Validation worker runs every 5 min, or via POST /api/validation/run", "Revalidation checker runs daily at 02:00 UTC"] },
-    { "dot": "amber", "title": "Retry policy", "items": ["Transient errors back off exponentially, capped at 1 hour", "Quota exhaustion retries after 24 hours", "needs_revalidation failures follow the same retry, failed and manual_review exits"] },
-    { "dot": "emerald", "title": "Priority", "items": ["70–89 days since validation → medium", "Under 70 days → low", "Each priority has its own share of the daily budget"] }
+    {
+      "dot": "cyan",
+      "title": "Who moves records",
+      "items": [
+        "Crawlers write pending (priority high) for new records, and for changed iPost1 records",
+        "Validation worker runs every 5 min, or via POST /api/validation/run",
+        "Revalidation checker runs daily at 02:00 UTC"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Retry policy",
+      "items": [
+        "Transient errors back off exponentially, capped at 1 hour",
+        "Quota exhaustion retries after 24 hours",
+        "needs_revalidation failures follow the same retry, failed and manual_review exits"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Priority",
+      "items": [
+        "70–89 days since validation → medium",
+        "Under 70 days → low",
+        "Each priority has its own share of the daily budget"
+      ]
+    }
   ]
 }
