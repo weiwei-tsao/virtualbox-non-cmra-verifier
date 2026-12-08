@@ -1,5 +1,7 @@
 # Frontend Component Patterns
 
+> Layout: `apps/web/` has no `src/` directory. Entry `index.tsx` (QueryClientProvider + ToastProvider) → `App.tsx`, which switches pages with `useState` (no router): `pages/Mailboxes.tsx`, `pages/Analytics.tsx`, `pages/Crawler.tsx`, plus a Settings placeholder.
+
 ## Toast Notification System
 
 **Location**: `contexts/ToastContext.tsx`, `components/Toast.tsx`, `components/ToastContainer.tsx`
@@ -30,9 +32,9 @@ function MyComponent() {
 
 ### Features
 
-- **Auto-dismiss**: Default 5 seconds, configurable
-- **Positioning**: Bottom-right corner
-- **Max visible**: 3 toasts at once (oldest dismissed first)
+- **Auto-dismiss**: Default 5 seconds via `showToast(message, type, duration)`; `duration <= 0` keeps it until closed
+- **Positioning**: Bottom-right corner (`ToastContainer`)
+- **Max visible**: 3 (`toasts.slice(-3)` shows the newest three)
 - **No dependencies**: Pure React implementation
 
 ### Pattern: Operation Lifecycle
@@ -54,50 +56,54 @@ const handleExport = async () => {
 
 ## Reusable Badge Components
 
-**Location**: `components/badges/`
+**Location**: `components/badges/` (re-exported from `components/badges/index.ts`)
 
 ### Available Badges
 
 ```typescript
 import { RDIBadge, CMRABadge, SourceBadge } from '../components/badges';
 
-// RDI Badge
-<RDIBadge rdi="Commercial" />    // Blue badge
-<RDIBadge rdi="Residential" />   // Green badge
-<RDIBadge rdi="" />              // Gray "Unknown"
+// RDI Badge (lucide icon + text)
+<RDIBadge rdi="Commercial" />    // Blue "Commercial"
+<RDIBadge rdi="Residential" />   // Green "Residential" — any non-Commercial value renders this
 
 // CMRA Badge
-<CMRABadge cmra="Y" />           // Blue "Yes"
-<CMRABadge cmra="N" />           // Gray "No"
-<CMRABadge cmra="" />            // Gray "Unknown"
+<CMRABadge cmra="Y" />           // Amber "CMRA"
+<CMRABadge cmra="N" />           // Slate "Not CMRA" — any non-Y value renders this
 
 // Source Badge
-<SourceBadge source="ATMB" />    // Purple badge
-<SourceBadge source="iPost1" />  // Orange badge
+<SourceBadge source="iPost1" />  // Purple "iPost1"
+<SourceBadge source="ATMB" />    // Indigo "ATMB" — any non-iPost1 value renders this
 ```
+
+There is no "Unknown" state: empty values fall into the second branch. Add one if unvalidated records need to be distinguished.
 
 ### Styling Patterns
 
-Each badge component handles its own styling:
+Each badge is a `React.FC` with a props interface and handles its own Tailwind classes:
 
 ```typescript
-// RDIBadge.tsx
-export function RDIBadge({ rdi }: { rdi: string }) {
-  const getColor = () => {
-    if (rdi === 'Commercial') return 'bg-blue-100 text-blue-800';
-    if (rdi === 'Residential') return 'bg-green-100 text-green-800';
-    return 'bg-gray-100 text-gray-800';
-  };
+interface RDIBadgeProps {
+  rdi: string;
+}
 
+export const RDIBadge: React.FC<RDIBadgeProps> = ({ rdi }) => {
+  if (rdi === 'Commercial') {
+    return (
+      <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-blue-100 text-blue-800">
+        <Building2 size={12} className="mr-1" /> Commercial
+      </span>
+    );
+  }
   return (
-    <span className={`px-2 py-1 rounded text-sm ${getColor()}`}>
-      {rdi || 'Unknown'}
+    <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800">
+      <Home size={12} className="mr-1" /> Residential
     </span>
   );
-}
+};
 ```
 
-**Pattern**: Encapsulate styling logic within component, consistent size/shape.
+**Pattern**: Encapsulate styling logic within the component, consistent size/shape. Tailwind is loaded from the CDN in `index.html`.
 
 ---
 
@@ -125,11 +131,11 @@ import { StatCard } from '../components/ui/StatCard';
 | Prop | Type | Description |
 |------|------|-------------|
 | `title` | string | Card header text |
-| `value` | string \| number | Main display value |
-| `icon` | ReactNode | Optional icon component |
-| `color` | string | Tailwind color classes |
-| `onClick` | () => void | Click handler (makes card interactive) |
-| `isActive` | boolean | Visual active state |
+| `value` | string | Main display value (format numbers before passing) |
+| `icon` | ReactNode | Icon component (required) |
+| `color` | string | Tailwind color classes (required) |
+| `onClick` | () => void | Optional click handler (makes card interactive) |
+| `isActive` | boolean | Optional visual active state |
 
 ### Pattern: Filter Cards
 
@@ -169,12 +175,7 @@ function MailboxesPage() {
   const { exportCSV } = useCSVExport();
 
   const handleExport = () => {
-    exportCSV({
-      state: selectedState,
-      cmra: selectedCMRA,
-      rdi: selectedRDI,
-      source: selectedSource,
-    });
+    exportCSV({ state, cmra, rdi, source });  // MailboxFilter; returns Promise<boolean>
   };
 
   return <button onClick={handleExport}>Export CSV</button>;
@@ -184,55 +185,50 @@ function MailboxesPage() {
 ### Features
 
 1. **Fetch-based download**: Better error handling than `window.open`
-2. **Dynamic filename extraction**: Reads `Content-Disposition` header
-3. **Toast notifications**: Lifecycle feedback (preparing → success/error)
-4. **Blob cleanup**: Proper memory management
+2. **Client-side filename**: built from the filters and the **local** time; the server's `Content-Disposition` filename is ignored
+3. **Always active only**: sends `active=true`
+4. **Toast notifications**: info (8s) → success / error
+5. **Blob cleanup**: `revokeObjectURL` and anchor removal
 
 ### Implementation Pattern
 
 ```typescript
-export function useCSVExport() {
+const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080';
+
+export const useCSVExport = () => {
   const { showToast } = useToast();
 
-  const exportCSV = async (filters: FilterParams) => {
-    showToast('Preparing export...', 'info');
-
+  const exportCSV = async (filter?: MailboxFilter) => {
     try {
-      // Build query params
-      const params = new URLSearchParams();
-      if (filters.state) params.append('state', filters.state);
-      if (filters.cmra) params.append('cmra', filters.cmra);
-      // ...
+      showToast('Preparing your export...', 'info', 8000);
 
-      // Fetch CSV
-      const response = await fetch(`${API_URL}/mailboxes/export?${params}`);
-      if (!response.ok) throw new Error('Export failed');
+      const qs = filter
+        ? toQueryString({ state: filter.state, cmra: filter.cmra, rdi: filter.rdi, source: filter.source, active: 'true' })
+        : 'active=true';
+      const response = await fetch(`${API_BASE}/api/mailboxes/export?${qs}`);
+      if (!response.ok) throw new Error(`Export failed with status ${response.status}`);
 
-      // Extract filename from Content-Disposition header
-      const disposition = response.headers.get('Content-Disposition');
-      const filenameMatch = disposition?.match(/filename="(.+)"/);
-      const filename = filenameMatch?.[1] || 'mailbox.csv';
-
-      // Download blob
+      const filename = generateFilename(filter);  // client-side, local time
       const blob = await response.blob();
-      const url = window.URL.createObjectURL(blob);
+      const downloadUrl = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
-      a.href = url;
+      a.href = downloadUrl;
       a.download = filename;
+      document.body.appendChild(a);
       a.click();
+      window.URL.revokeObjectURL(downloadUrl);
+      document.body.removeChild(a);
 
-      // Cleanup
-      window.URL.revokeObjectURL(url);
-
-      showToast('Export completed!', 'success');
+      showToast('CSV exported successfully!', 'success');
+      return true;
     } catch (error) {
-      showToast('Export failed', 'error');
-      console.error('Export error:', error);
+      showToast(error instanceof Error ? error.message : 'Export failed. Please try again.', 'error');
+      return false;
     }
   };
 
   return { exportCSV };
-}
+};
 ```
 
 ### Why Fetch over window.open?
@@ -246,36 +242,27 @@ export function useCSVExport() {
 
 ## Export Filename Format
 
-CSV exports use dynamic filenames based on active filters.
+Two filename generators exist; the **frontend's** is what users get.
 
-### Format
+### Frontend (used for downloads)
 
 ```
-mailbox-{state}-{source}-{cmra}-{rdi}-{timestamp}.csv
+mailbox_{state}_{source}_{rdi}_{CMRA|Non-CMRA}_{YYYY-MM-DD-HH-MM-SS}.csv
 ```
 
-- Empty filter segments are **skipped**
-- Timestamp in **UTC** (RFC3339 basic format)
-
-### Examples
+- Underscore separators, empty filters skipped
+- `cmra=Y` → `CMRA`, `cmra=N` → `Non-CMRA`
+- Timestamp in the browser's **local** time
 
 | Active Filters | Filename |
 |----------------|----------|
-| None | `mailbox-20260313T142530Z.csv` |
-| State=CA | `mailbox-CA-20260313T142530Z.csv` |
-| State=CA, Source=ATMB | `mailbox-CA-ATMB-20260313T142530Z.csv` |
-| State=CA, Source=ATMB, CMRA=Y | `mailbox-CA-ATMB-Y-20260313T142530Z.csv` |
-| All filters | `mailbox-CA-ATMB-Y-Commercial-20260313T142530Z.csv` |
+| None | `mailbox_2026-03-14-21-33-16.csv` |
+| State=CA | `mailbox_CA_2026-03-14-21-33-16.csv` |
+| State=CA, Source=ATMB, RDI=Commercial, CMRA=Y | `mailbox_CA_ATMB_Commercial_CMRA_2026-03-14-21-33-16.csv` |
 
-### Extraction Pattern
+### Backend (`Content-Disposition`)
 
-```typescript
-const disposition = response.headers.get('Content-Disposition');
-const filenameMatch = disposition?.match(/filename="(.+)"/);
-const filename = filenameMatch?.[1] || 'mailbox.csv';
-```
-
-**Why**: Filename reflects what's in the CSV, making it self-documenting.
+`generateExportFilename` in `internal/platform/http/router.go` produces `mailbox-{state}-{source}-{cmra}-{rdi}-{YYYYMMDDTHHMMSSZ}.csv` (hyphens, UTC). CORS exposes `Content-Disposition`, but the current UI does not read it. If you change one format, decide whether to keep both.
 
 ---
 
@@ -442,29 +429,19 @@ export function StatCard({
 
 ### API Response Types
 
-```typescript
-// types.ts
-export interface Mailbox {
-  id: string;
-  name: string;
-  addressRaw: {
-    street: string;
-    city: string;
-    state: string;
-    zip: string;
-  };
-  cmra: string;
-  rdi: string;
-  source: string;
-  price: number;
-  link: string;
-}
+Shared types live in `types.ts` (`Mailbox`, `MailboxFilter`, `Stats`, `CrawlRun`, `ValidationStats`, `ValidationRun`). All HTTP calls go through the `api` object in `services/api.ts`:
 
-// api.ts
-export async function fetchMailboxes(filters: FilterParams): Promise<Mailbox[]> {
-  const response = await fetch(`${API_URL}/mailboxes?${buildParams(filters)}`);
-  return response.json();
-}
+```typescript
+// services/api.ts
+const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080';
+
+export const api = {
+  getMailboxes: async (filter: MailboxFilter) => { /* GET /api/mailboxes */ },
+  getStats: async (): Promise<Stats> => { /* ... */ },
+  triggerCrawl: async (links: string[]): Promise<string> => { /* POST /api/crawl/run */ },
+  triggerValidation: async () => { /* POST /api/validation/run */ },
+  // getCrawlRuns, cancelCrawlRun, refreshStats, getValidationStats, getValidationRuns, ...
+};
 ```
 
-**Pattern**: Define shared types in `types.ts`, use in API services and components.
+**Pattern**: Add new endpoints to `api` in `services/api.ts` and their types to `types.ts`; components call them through TanStack Query (`useQuery` / `useMutation`). `VITE_API_BASE_URL` is baked in at build time.

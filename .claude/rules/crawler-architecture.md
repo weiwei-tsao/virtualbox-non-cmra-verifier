@@ -1,42 +1,81 @@
 # Crawler Architecture Patterns
 
-## Batch Processing Workflow
+> Diagrams: [system overview](../../docs/diagrams/system-overview.html), [validation lifecycle](../../docs/diagrams/validation-lifecycle.html).
 
-All three crawlers (ATMB, iPost1, Reprocess) follow the same pattern:
+## Crawl Writes, Validation Enriches
+
+Crawling and Smarty validation are two separate pipelines that meet in the `mailboxes` collection.
 
 ```
-1. Collect items in buffer (max 20)
-2. When buffer full:
-   a. Batch validate with Smarty API (up to 100 addresses/request)
-   b. BatchUpsert to Firestore (all 20 records in one write)
-3. Continue until complete
-4. Mark-and-sweep: Set active=false for missing records
+Crawl job (ATMB / iPost1)                 Validation service
+─────────────────────────                 ──────────────────
+1. Discover / pre-check links             1. ProcessRetries: retry_scheduled → pending when due
+2. Fetch + parse                          2. For each priority (high, medium, low) within quota:
+3. Set validationStatus=pending,             fetch pending + needs_revalidation
+   validationPriority=high                3. BatchHandler → Smarty (≤100 per request)
+4. BatchUpsert every 20 items             4. BatchUpsert successes, record quota usage
+5. Mark-and-sweep (active=false)          5. Failures → retry_scheduled / failed / manual_review
+6. Recompute system/stats
 ```
 
-### Critical Rule
+### Critical Rules
 
-**Never call Smarty API individually per address**. Always use batch validation.
+**Crawlers never call Smarty.** Set `ValidationStatus = "pending"` and let `internal/business/validation` do it.
 
-❌ **Wrong** - Exceeds quota:
+**Never call Smarty per address in a loop.** Use `ValidateMailboxBatch` (100 addresses/request). `BatchHandler.ValidateBatch` falls back to `ValidateMailbox` per item only for rows the batch returned no candidate for, or after a transient/unknown batch error. Quota-exhausted and permanent batch errors fail the whole batch without individual calls.
+
+❌ **Wrong** - validating inside a crawler:
 ```go
-for _, addr := range addresses {
-    result, err := smarty.Validate(addr)  // 2000 API calls
-}
+parsed, _ := ParseMailboxHTML(body, link)
+parsed, _ = smarty.ValidateMailbox(ctx, parsed)  // crawler must not call Smarty
 ```
 
-✅ **Correct** - Batch validation:
+✅ **Correct**:
 ```go
-results, err := smarty.BatchValidate(addresses)  // 20 API calls (100 per batch)
+parsed.ValidationStatus = "pending"
+parsed.ValidationPriority = "high"
+toSave = append(toSave, parsed)  // BatchUpsert every 20; validation worker picks it up
 ```
 
-### Why Batching Matters
+### Triggers
 
-| Approach | 2000 Addresses | API Calls |
-|----------|----------------|-----------|
-| Individual | 2000 | 2000 |
-| Batch (100) | 2000 | 20 |
+| Trigger | Where | Notes |
+|---------|-------|-------|
+| Validation worker, every 5 min | `cmd/server/main.go` | Only if `ENABLE_VALIDATION_WORKERS=true`; runs `ProcessRetries` then `ProcessPendingValidations("automatic")`, 10-min timeout |
+| `POST /api/validation/run` | router | `ProcessPendingValidations("manual")` in a background goroutine; does not run `ProcessRetries` |
+| Revalidation checker, daily 02:00 UTC | `cmd/server/main.go` | Only if `ENABLE_REVALIDATION_CHECKER=true`; also `POST /api/validation/revalidation/check` |
 
-**Savings**: 99% reduction in API usage
+---
+
+## Validation Status Lifecycle
+
+```
+pending ──Smarty OK──────────────▶ validated ──> 90 days (daily check)──▶ needs_revalidation
+   │  ▲                               │  ▲                                     │
+   │  └──nextRetryAt reached──┐       │  └────────────re-validated─────────────┘
+   │                          │       └──iPost1 crawl: data changed──▶ pending
+   ├──transient / quota──▶ retry_scheduled
+   ├──permanent error────▶ failed
+   └──attempts ≥ MaxRetryAttempts──▶ manual_review
+```
+
+`handleFailedValidations` (`validation/service.go`):
+
+| Error type | Next status | nextRetryAt | Attempts |
+|------------|-------------|-------------|----------|
+| Permanent | `failed` | none | +1 |
+| Quota exhausted | `retry_scheduled` | now + 24h | unchanged |
+| Transient, attempts ≥ `MaxRetryAttempts` | `manual_review` | none | +1 |
+| Transient | `retry_scheduled` | exponential backoff (base/multiplier/jitter from config, max 1h) | +1 |
+
+Revalidation checker (`revalidation_checker.go`) over `validated` records:
+- older than `RevalidationInterval` (90 days) → `needs_revalidation`, priority `high`
+- older than `RevalidationThreshold` (70 days) → priority `medium`
+- otherwise → priority `low`
+
+### Quota
+
+`QuotaManager` splits `DailyValidationBudget` into high/medium priority quotas (low gets the remainder) and records usage in `system_config/quota_usage/daily/{YYYY-MM-DD}`.
 
 ---
 
@@ -46,9 +85,9 @@ Records store `parserVersion` and `rawHTML` to enable reprocessing without re-fe
 
 ### Workflow
 
-1. **Parser bug found** → Increment `CurrentParserVersion` in `scraper.go`:
+1. **Parser bug found** → Increment `CurrentParserVersion` in `crawler/scraper.go`:
    ```go
-   const CurrentParserVersion = "v1.2"  // Was v1.1
+   const CurrentParserVersion = "v1.2"  // currently "v1.1"
    ```
 
 2. **Deploy code** to production
@@ -57,100 +96,64 @@ Records store `parserVersion` and `rawHTML` to enable reprocessing without re-fe
    ```bash
    POST /api/crawl/reprocess
    {
-     "outdatedOnly": true
+     "onlyOutdated": true
    }
    ```
+   Optional fields: `targetVersion` (defaults to `CurrentParserVersion`), `forceRevalidate`.
 
-4. **System re-parses** all outdated records from stored HTML (~2 min vs ~30 min re-crawl)
+4. **System re-parses** outdated records from stored HTML (~2 min vs ~30 min re-crawl)
+
+### How Reprocess Works
+
+`ReprocessFromDB` loads **all** mailboxes with `FetchAllMap()` (full documents, needs `rawHTML`), filters in memory (`OnlyOutdated` skips records already at the target version), re-parses `rawHTML`, and upserts in batches of 100.
+
+Reprocess is the **only** path that calls Smarty directly: it batch-validates a record when its `dataHash` changed or `forceRevalidate` is set (useful after switching from mock to real Smarty). Otherwise it copies the existing CMRA/RDI.
 
 ### When to Use Reprocessing
 
-✅ **Use for**:
-- Parser bug fixes
-- Parser improvements
-- Testing parser changes
-- Adding new extracted fields
+✅ **Use for**: parser bug fixes, parser improvements, new extracted fields
 
-❌ **Don't use for**:
-- New data sources (need initial crawl)
-- HTML structure changes (requires re-fetch)
-- Changed URLs (need re-crawl)
-
-### Implementation Pattern
-
-```go
-// In scraper.go
-const CurrentParserVersion = "v1.2"
-
-// When saving mailbox
-mailbox := model.Mailbox{
-    // ... fields ...
-    RawHTML:        htmlContent,
-    ParserVersion:  CurrentParserVersion,
-    LastParsedAt:   time.Now(),
-}
-```
+❌ **Don't use for**: new data sources, changed source HTML structure, changed URLs (all need a re-crawl)
 
 ---
 
 ## Metadata-Only Fetching
 
-`FetchAllMetadata()` loads only essential fields instead of full documents.
+`FetchAllMetadata()` selects only `link, dataHash, cmra, rdi, id, source, active` and returns `map[string]model.Mailbox` keyed by `link` (falls back to doc ID).
 
-### Performance Impact
-
-| Method | Data Size | Fields Loaded |
-|--------|-----------|---------------|
-| `FetchAllMap()` | ~200MB for 2000 docs | All fields (including rawHTML) |
-| `FetchAllMetadata()` | ~2MB for 2000 docs | `id`, `link`, `dataHash`, `cmra`, `rdi` |
-
-**Reduction**: 90% smaller, enables 30+ crawls/day within free tier (vs 3 before)
-
-### Usage Pattern
-
-```go
-// At crawl start - deduplication check
-metadata, err := repo.FetchAllMetadata(ctx)
-
-// During reprocessing - need full documents
-fullDocs, err := repo.FetchAllMap(ctx)
-```
-
-### Implementation
-
-```go
-// In mailbox_repo.go
-func (r *MailboxRepository) FetchAllMetadata(ctx context.Context) (map[string]MetadataOnly, error) {
-    iter := r.client.Collection("mailboxes").
-        Select("id", "link", "dataHash", "cmra", "rdi").  // Only these fields
-        Documents(ctx)
-
-    // ... process ...
-}
-```
+| Method | Fields Loaded | Used by |
+|--------|---------------|---------|
+| `FetchAllMetadata()` | 7 metadata fields | ATMB `PreCheckLinks`, iPost1 `ProcessAndValidate` |
+| `FetchAllMap()` | All (including `rawHTML`) | Reprocess, `system/stats` recompute after each crawl, `POST /api/stats/refresh` |
 
 ---
 
 ## Data Deduplication
 
-Uses `dataHash` (MD5 of name + address) to skip unchanged records.
+Uses `dataHash` to skip unchanged records. Hashing differs by source:
+- ATMB: `util.HashMailboxKey(name, addressRaw)`
+- iPost1: `hashMailbox(mb)` in `ipost1/discovery.go`
 
-### Deduplication Logic
+### ATMB: link-level pre-check
 
-```go
-existingHash := metadata[id].dataHash
-newHash := computeHash(parsed.Name, parsed.Address)
-existingCMRA := metadata[id].cmra
+`PreCheckLinks` splits seed/discovered links:
 
-if existingHash == newHash && existingCMRA != "" {
-    stats.skipped++
-    continue  // Skip - already validated, no changes
-}
-```
+| Category | Action |
+|----------|--------|
+| Not in DB | Fetch, parse, save as `pending` |
+| In DB | Counted as skipped, **never re-fetched** |
+| In DB, same source, inactive | Re-activated (`BulkSetActive(true)`) |
+| In DB for this source but not in links | Deactivated (`BulkSetActive(false)`) |
+
+Consequence: content changes on an existing ATMB page are not detected by a crawl.
+
+### iPost1: hash comparison
+
+All locations are reloaded each run. A record is skipped when `prev.DataHash == mb.DataHash && prev.CMRA != ""`; otherwise it's saved as `pending` (keeping its document ID).
 
 ### Critical Gotcha
 
-**Cannot rely on `parsed.CMRA` from HTML parsing** - it's always empty after parsing. Must check stored values from database.
+**Cannot rely on `parsed.CMRA` from HTML parsing** - it's always empty after parsing. Check stored values from `FetchAllMetadata()`.
 
 ❌ **Wrong**:
 ```go
@@ -161,119 +164,38 @@ if parsed.CMRA == "Y" {  // Always false - CMRA not in HTML
 
 ✅ **Correct**:
 ```go
-existingCMRA := metadata[id].cmra  // From database
-if existingHash == newHash && existingCMRA != "" {
+if prev, ok := existing[mb.Link]; ok && prev.DataHash == mb.DataHash && prev.CMRA != "" {
     skip()
 }
 ```
 
-### Hash Computation
+---
 
-```go
-import "crypto/md5"
+## Job Lifecycle
 
-func computeDataHash(name, street, city, state, zip string) string {
-    raw := name + street + city + state + zip
-    sum := md5.Sum([]byte(raw))
-    return fmt.Sprintf("%x", sum)
-}
-```
+`crawler.Service.Start`, `StartIPost1Crawl` and `Reprocess`:
+
+1. `StartRun` writes a `crawl_runs` doc (`status=running`)
+2. Run in a goroutine with `context.WithTimeout(context.Background(), 30*time.Minute)` plus a cancel func registered in `JobManager`
+3. `POST /api/crawl/runs/:runId/cancel` → `JobManager.Cancel` + `RunRepository.CancelRun`
+4. A deferred `FinishRun` always writes the final status (`success` / `failed` / `cancelled`), even after a panic
+5. A run is marked `failed` if nothing validated or skipped and `Failed ≥ Found`
+
+### No Worker Pool
+
+ATMB detail pages are fetched **sequentially** in `ScrapeAndUpsert`. `Orchestrator`/`NewOrchestrator` in `orchestrator.go` is not called anywhere, and `CRAWLER_CONCURRENCY` / the `workerCnt` passed to `NewService` (hard-coded 5 in `main.go`) have no effect. If you add concurrency, wire it here and document it.
 
 ---
 
-## Worker Pool Pattern
+## Multi-Credential Smarty Client
 
-ATMB crawler uses concurrent worker pool for parallel processing.
+`internal/platform/smarty/client.go`:
 
-### Architecture
-
-```
-orchestrator.go:
-- N concurrent workers (CRAWLER_CONCURRENCY env var)
-- Each worker: fetch → parse → collect in buffer
-- Shared channel for results aggregation
-- Coordinator: batch validate → write to DB
-```
-
-### Configuration
-
-| Environment | Workers | Reason |
-|-------------|---------|--------|
-| Local dev | 10+ | High CPU/memory available |
-| Render free tier | 5 | CPU/memory limited |
-| Production (paid) | 10-20 | Based on instance size |
-
-### Implementation Pattern
-
-```go
-// In orchestrator.go
-func (o *Orchestrator) Run(ctx context.Context, urls []string) error {
-    concurrency := o.config.CrawlerConcurrency  // Default: 5
-
-    workChan := make(chan string, len(urls))
-    resultsChan := make(chan Result, concurrency)
-
-    // Start workers
-    for i := 0; i < concurrency; i++ {
-        go o.worker(ctx, workChan, resultsChan)
-    }
-
-    // Feed work
-    for _, url := range urls {
-        workChan <- url
-    }
-    close(workChan)
-
-    // Collect results
-    // ...
-}
-```
-
----
-
-## Multi-Credential Load Balancing
-
-Smarty client supports multiple credentials for quota distribution.
-
-### Configuration
-
-```bash
-# .env.local
-SMARTY_AUTH_ID=id1,id2,id3
-SMARTY_AUTH_TOKEN=token1,token2,token3
-```
-
-### Load Balancing Strategy
-
-- **Round-robin**: Rotate through credentials
-- **Circuit breaker**: Skip credential on 429 (rate limit) or 402 (quota exceeded)
-- **Recovery**: Retry failed credentials after cooldown period
-
-### Implementation
-
-```go
-// In smarty/client.go
-type Client struct {
-    credentials []Credential
-    currentIdx  int
-    failedCreds map[int]time.Time  // Circuit breaker
-}
-
-func (c *Client) BatchValidate(ctx context.Context, addrs []AddressRaw) ([]Result, error) {
-    cred := c.nextCredential()  // Round-robin with circuit breaker
-
-    resp, err := c.callAPI(cred, addrs)
-    if err != nil {
-        if isRateLimitError(err) {
-            c.markFailed(c.currentIdx)  // Circuit breaker
-            return c.BatchValidate(ctx, addrs)  // Retry with next credential
-        }
-        return nil, err
-    }
-
-    return resp, nil
-}
-```
+- **Round-robin** start index across `SMARTY_AUTH_ID`/`SMARTY_AUTH_TOKEN` pairs
+- **Circuit breaker per credential**: after `BreakerMax` (default 5) consecutive 402/429 responses the credential is skipped; it resets only on a later success (no time-based cooldown)
+- Returns `ErrAllCredentialsExhausted` when every credential is open
+- Batch requests are chunked at 100 addresses (`maxBatchSize`)
+- **Mock mode** (`SMARTY_MOCK=true`): returns CMRA=Y, RDI=Commercial without network calls
 
 ---
 
@@ -281,142 +203,44 @@ func (c *Client) BatchValidate(ctx context.Context, addrs []AddressRaw) ([]Resul
 
 | Aspect | ATMB | iPost1 |
 |--------|------|--------|
-| **Scraping** | goquery (static HTML) | chromedp (browser automation) |
-| **Discovery** | Scrape index page | AJAX endpoints |
-| **Parser** | `crawler/parser.go` | `crawler/ipost1/parser.go` |
-| **Speed** | Fast (~5 min) | Slower (~15 min) |
-| **Cloudflare** | No protection | Requires bypass |
-| **Complexity** | Simple HTTP requests | Headless browser required |
+| **Fetching** | `HTTPFetcher` (20s timeout, 3 attempts) | chromedp headless Chrome |
+| **Discovery** | Expand seed listing pages (`/l/usa…`) in `discovery.go` | AJAX: `get_states_list`, then `get_mail_centers&state_id=` per state |
+| **Parser** | `crawler/parser.go` (goquery) | `crawler/ipost1/parser.go` (goquery + regex) |
+| **Change detection** | New links only | Hash comparison on every location |
+| **Cloudflare** | No | Must visit `https://ipostal1.com` first (8s wait) |
 
-### ATMB Pattern (goquery)
-
-```go
-// Simple HTTP request
-resp, err := http.Get(url)
-doc, err := goquery.NewDocumentFromReader(resp.Body)
-
-// Parse with CSS selectors
-name := doc.Find(".location-name").Text()
-```
-
-### iPost1 Pattern (chromedp)
+### iPost1 Session Requirement
 
 ```go
-// Must establish browser session first
-ctx, cancel := chromedp.NewContext(context.Background())
-defer cancel()
-
-// Navigate to establish session
-chromedp.Run(ctx, chromedp.Navigate("https://ipost1.com"))
-
-// Then make AJAX calls
-var htmlResponse string
-chromedp.Run(ctx,
-    chromedp.Navigate("https://ipost1.com/locations_ajax.php?action=get_states_list"),
-    chromedp.InnerHTML("body", &htmlResponse),
+chromedp.Run(c.ctx,
+    chromedp.Navigate(BaseURL),         // establish session, pass Cloudflare
+    chromedp.Sleep(8*time.Second),
+)
+chromedp.Run(c.ctx,
+    chromedp.Navigate(BaseURL+StatesEndpoint),
+    chromedp.Text("body", &responseBody, chromedp.NodeVisible),
 )
 ```
 
-### Critical for iPost1
-
-**Must establish browser session before AJAX calls**, otherwise Cloudflare blocks the request.
-
----
-
-## Mark-and-Sweep Deletion
-
-Detects and soft-deletes records that no longer exist at the source.
-
-### Workflow
-
-```
-1. Track all seen IDs during crawl
-   seenIDs := map[string]bool{}
-
-2. Query existing records for this source
-   existing := repo.FetchAllBySource(ctx, "ATMB")
-
-3. Find unseen records
-   for id := range existing {
-       if !seenIDs[id] {
-           toDelete = append(toDelete, id)
-       }
-   }
-
-4. Soft delete (set active=false)
-   for _, id := range toDelete {
-       repo.UpdateActive(ctx, id, false)
-   }
-```
-
-### Why Soft Delete?
-
-- Preserves historical data
-- Enables recovery if source temporarily unavailable
-- Supports analytics (trend analysis)
-- Allows audit trail
-
-### Implementation
-
-```go
-// In scraper.go
-func (s *Scraper) markAndSweep(ctx context.Context, seenIDs map[string]bool) error {
-    existing, err := s.repo.FetchAllMetadata(ctx)  // Only this source
-    if err != nil {
-        return err
-    }
-
-    var toDeactivate []string
-    for id := range existing {
-        if !seenIDs[id] {
-            toDeactivate = append(toDeactivate, id)
-        }
-    }
-
-    return s.repo.BulkSetActive(ctx, toDeactivate, false)
-}
-```
+In Docker set `CHROME_NO_SANDBOX=true` (adds `--no-sandbox`, `--disable-dev-shm-usage`).
 
 ---
 
 ## Incremental Batch Writes
 
-Write every 20 items instead of accumulating all records in memory.
-
-### Benefits
-
-| Approach | Memory Usage | Resume on Failure | Data Loss on Crash |
-|----------|--------------|-------------------|-------------------|
-| All at end | High (200MB+) | No | All records |
-| Incremental (20) | Low (~2MB) | Yes | Last 20 records |
-
-### Pattern
+Crawlers flush to Firestore every 20 records (`incrementalWriteThreshold` in ATMB, `batchSize` in iPost1); `BatchUpsert` itself commits up to 400 docs per Firestore batch. A crash loses at most the unflushed buffer.
 
 ```go
-buffer := []model.Mailbox{}
-const batchSize = 20
+const incrementalWriteThreshold = 20
 
-for _, url := range urls {
-    mailbox := processURL(url)
-    buffer = append(buffer, mailbox)
-
-    if len(buffer) >= batchSize {
-        // Validate batch
-        validated := validator.BatchValidate(ctx, buffer)
-
-        // Write batch
-        repo.BatchUpsert(ctx, validated)
-
-        // Clear buffer
-        buffer = []model.Mailbox{}
+toSave = append(toSave, parsed)
+if len(toSave) >= incrementalWriteThreshold {
+    if err := store.BatchUpsert(ctx, toSave); err != nil {
+        return stats, fmt.Errorf("batch upsert: %w", err)
     }
+    toSave = toSave[:0]
 }
-
-// Write remaining
-if len(buffer) > 0 {
-    validated := validator.BatchValidate(ctx, buffer)
-    repo.BatchUpsert(ctx, validated)
-}
+// ...flush remainder after the loop
 ```
 
 ---
@@ -424,8 +248,9 @@ if len(buffer) > 0 {
 ## Common Pitfalls
 
 1. **Forgetting to increment parser version** → Reprocess won't pick up changes
-2. **Using individual Smarty calls** → Exceeds quota
+2. **Calling Smarty from a crawler** → bypasses quota and retry handling
 3. **Checking `parsed.CMRA` after HTML parse** → Always empty, check DB values
-4. **Setting `CRAWLER_CONCURRENCY` too high on Render** → OOM errors (limit: 5)
+4. **Expecting ATMB re-crawls to refresh existing pages** → only new links are fetched
 5. **Not establishing chromedp session for iPost1** → Cloudflare blocks
-6. **Loading full documents for deduplication** → Exceeds Firestore quota
+6. **Loading full documents for deduplication** → Exceeds Firestore read budget
+7. **Assuming background workers run** → both flags default to `false`
